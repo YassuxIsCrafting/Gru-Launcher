@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "gru-launcher-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-10-01",
+  "assets": { "directory": "./public", "binding": "ASSETS" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "gru-launcher-db",
+      "database_id": "bf4a19ef-c079-4360-8b7b-46431ef18061",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "PAYMENT_MODE": "demo",
+    "DIAMANT_PRICE_MAD": "20"
+  },
+  "observability": { "enabled": true }
+}
