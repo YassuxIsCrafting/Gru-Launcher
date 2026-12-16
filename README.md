@@ -48,8 +48,8 @@ npm run deploy             # deploy the Worker
 
 ### Publishing a game
 
-1. Zip the game build (for example a Unity build folder) and host it at a public URL: a GitHub Release, Cloudflare R2, etc.
-2. Fill in `download_url`, `download_size` (bytes), `exe_path` and `version` for that game:
+1. Host the build at a public URL, for example as a GitHub Release asset. Three formats work: a **.zip** archive, a **portable .exe**, or a **setup .exe** (NSIS installer, installed silently into the game folder). Set `install_kind` to `zip`, `exe` or `installer`, or leave it on `auto` to detect from the file name.
+2. Fill in `download_url`, `download_size` (bytes), `exe_path` (the game exe once installed), `install_kind` and `version` for that game:
 
 ```powershell
 $h = @{ Authorization = "Bearer <ADMIN_TOKEN>" }

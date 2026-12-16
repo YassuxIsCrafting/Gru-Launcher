@@ -428,7 +428,7 @@ route('GET', '/api/games/:slug/download', async (req, env, p, url) => {
   const sub = owned ? null : await activeSubscription(env, u.id);
   if (!owned && !sub) throw new HttpError(403, 'Tu ne possèdes pas ce jeu');
   if (!g.download_url) throw new HttpError(404, "Aucune version téléchargeable n'est encore disponible pour ce jeu");
-  return json({ url: absolutize(g.download_url, url.origin), version: g.version, size: g.download_size, exe_path: g.exe_path });
+  return json({ url: absolutize(g.download_url, url.origin), version: g.version, size: g.download_size, exe_path: g.exe_path, kind: g.install_kind || 'auto' });
 });
 
 // --- subscription
@@ -473,7 +473,7 @@ route('POST', '/api/subscription/cancel', async (req, env) => {
 // --- admin
 const GAME_FIELDS = ['slug', 'title', 'tagline', 'description', 'long_description', 'price_mad', 'cover_url', 'hero_url',
   'logo_url', 'accent_color', 'genres', 'developer', 'version', 'download_url', 'download_size', 'exe_path', 'featured',
-  'diamond_only', 'sort_order', 'published', 'release_date'];
+  'diamond_only', 'sort_order', 'published', 'release_date', 'install_kind'];
 
 function pickGame(b: Record<string, any>) {
   const out: Record<string, any> = {};

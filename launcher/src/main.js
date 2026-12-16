@@ -170,7 +170,31 @@ async function walk(dir, pred, depth = 0) {
   return null;
 }
 
-ipcMain.handle('games:install', async (_e, { slug, title, url, exePath, version, size }) => {
+/** Install kinds: "zip" (archive), "exe" (portable exe), "installer" (NSIS setup, run silently). */
+function detectKind(url, kind) {
+  if (['zip', 'exe', 'installer'].includes(kind)) return kind;
+  const name = path.basename(new URL(url).pathname).toLowerCase();
+  if (!name.endsWith('.exe')) return 'zip';
+  return /setup|install/.test(name) ? 'installer' : 'exe';
+}
+
+// Runs an exe with arguments passed verbatim (NSIS wants /D=path unquoted, even with spaces).
+function runVerbatim(file, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, { windowsVerbatimArguments: true, argv0: `"${file}"`, windowsHide: true, ...opts });
+    child.on('error', reject);
+    child.on('exit', (code) => resolve(code));
+  });
+}
+
+async function findUninstaller(dir) {
+  try {
+    const f = (await fsp.readdir(dir)).find((n) => /^uninstall.*\.exe$/i.test(n));
+    return f ? path.join(dir, f) : null;
+  } catch { return null; }
+}
+
+ipcMain.handle('games:install', async (_e, { slug, title, url, exePath, version, size, kind: kindHint }) => {
   if (downloads.has(slug)) throw new Error('Téléchargement déjà en cours');
   if (!/^https?:\/\//.test(url)) throw new Error('URL de téléchargement invalide');
   const s = loadStore();
@@ -183,9 +207,8 @@ ipcMain.handle('games:install', async (_e, { slug, title, url, exePath, version,
   const emit = () => send('games:progress', { ...progress });
   emit();
 
-  const urlPath = new URL(url).pathname.toLowerCase();
-  const isExe = urlPath.endsWith('.exe');
-  const tmpFile = path.join(tmpDir, `${slug}-${Date.now()}${isExe ? '.exe' : '.zip'}`);
+  const kind = detectKind(url, kindHint);
+  const tmpFile = path.join(tmpDir, `${slug}-${Date.now()}${kind === 'zip' ? '.zip' : '.exe'}`);
   try {
     const res = await net.fetch(url, { signal: controller.signal });
     if (!res.ok) throw new Error(`Téléchargement échoué (HTTP ${res.status})`);
@@ -208,21 +231,30 @@ ipcMain.handle('games:install', async (_e, { slug, title, url, exePath, version,
     await new Promise((r, j) => out.end((err) => (err ? j(err) : r())));
 
     progress.phase = 'install'; emit();
-    await fsp.rm(gameDir, { recursive: true, force: true });
-    await fsp.mkdir(gameDir, { recursive: true });
+    if (running.has(slug)) throw new Error('Ferme le jeu avant de le mettre à jour');
     let exe;
-    if (isExe) {
+    if (kind === 'installer') {
+      // Silent NSIS install into the game folder (an existing install is upgraded in place).
+      await fsp.mkdir(gameDir, { recursive: true });
+      const code = await runVerbatim(tmpFile, ['/S', `/D=${gameDir}`]);
+      if (code !== 0) throw new Error(`L'installateur a échoué (code ${code})`);
+      exe = await findExe(gameDir, exePath);
+    } else if (kind === 'exe') {
+      await fsp.rm(gameDir, { recursive: true, force: true });
+      await fsp.mkdir(gameDir, { recursive: true });
       const name = exePath ? path.basename(exePath) : `${slug}.exe`;
       await fsp.copyFile(tmpFile, path.join(gameDir, name));
       exe = name;
     } else {
+      await fsp.rm(gameDir, { recursive: true, force: true });
+      await fsp.mkdir(gameDir, { recursive: true });
       await extractZip(tmpFile, { dir: gameDir });
       exe = await findExe(gameDir, exePath);
     }
     if (!exe) throw new Error("Aucun exécutable trouvé dans l'archive du jeu");
     const prev = s.installed[slug] || {};
     s.installed[slug] = {
-      dir: gameDir, exe, version, title, installedAt: new Date().toISOString(),
+      dir: gameDir, exe, version, title, kind, installedAt: new Date().toISOString(),
       size: progress.received, playtime: prev.playtime || 0, lastPlayed: prev.lastPlayed || null,
     };
     saveStore();
@@ -275,7 +307,8 @@ ipcMain.handle('games:launch', async (_e, slug) => {
 
 ipcMain.handle('games:stop', (_e, slug) => {
   const r = running.get(slug);
-  if (r) try { process.kill(r.child.pid); } catch { /* already gone */ }
+  // Kill the whole process tree: Electron/Unity games spawn helper processes.
+  if (r) spawn('taskkill', ['/PID', String(r.child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => {});
   return true;
 });
 
@@ -290,6 +323,14 @@ ipcMain.handle('games:uninstall', async (_e, slug) => {
     detail: `Le dossier ${info.dir} sera supprimé.`,
   });
   if (r.response !== 0) return false;
+  const uninstaller = await findUninstaller(info.dir);
+  if (uninstaller) {
+    // Official installer (NSIS): run its silent uninstall so it also cleans the registry.
+    // It hands off to a temp copy and returns at once, so wait for the game exe to disappear.
+    await runVerbatim(uninstaller, ['/currentuser', '/S']).catch(() => {});
+    const exe = path.join(info.dir, info.exe);
+    for (let i = 0; i < 120 && fs.existsSync(exe); i++) await new Promise((res) => setTimeout(res, 500));
+  }
   await fsp.rm(info.dir, { recursive: true, force: true });
   delete s.installed[slug];
   saveStore();

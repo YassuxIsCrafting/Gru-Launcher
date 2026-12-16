@@ -502,7 +502,7 @@ async function installGame(g) {
     const info = await api(`/games/${encodeURIComponent(g.slug)}/download`);
     S.downloads[g.slug] = { slug: g.slug, phase: 'download', received: 0, total: info.size || 0, speed: 0 };
     updateActions(g.slug); renderSidebar();
-    const res = await window.gru.games.install({ slug: g.slug, title: g.title, url: info.url, exePath: info.exe_path, version: info.version, size: info.size });
+    const res = await window.gru.games.install({ slug: g.slug, title: g.title, url: info.url, exePath: info.exe_path, version: info.version, size: info.size, kind: info.kind });
     if (res) toast(`${g.title} est installé !`, 'ok');
   } catch (err) {
     toast(err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'error');
