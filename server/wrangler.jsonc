@@ -12,9 +12,5 @@
       "migrations_dir": "migrations"
     }
   ],
-  "vars": {
-    "PAYMENT_MODE": "demo",
-    "DIAMANT_PRICE_MAD": "20"
-  },
   "observability": { "enabled": true }
 }

@@ -1,7 +1,7 @@
 {
   "name": "gru-launcher",
   "productName": "Gru Launcher",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Gru Launcher — boutique et bibliothèque de jeux",
   "main": "src/main.js",
   "author": "Gru Studio",

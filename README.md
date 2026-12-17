@@ -1,6 +1,6 @@
 # Gru Launcher
 
-A desktop game launcher (Windows) with a store, a library, downloads and the **Diamant** subscription.
+A desktop game launcher (Windows) with a store, a library, downloads and three subscriptions: **Essentiel**, **Gold** and **Diamant**.
 
 ```
 launcher/   Electron app (French UI): login, store, library, downloads, settings
@@ -13,7 +13,18 @@ Live API: `https://gru-launcher-api.yasser-mobiarchitects.workers.dev`
 
 - **Accounts**: e-mail sign-in in two steps, account creation, password reset by 6-digit code, session kept on the PC (encrypted with Windows DPAPI).
 - **Store**: *Découvrir* (hero carousel, Diamant offer, game list), *Parcourir* (search, genres, sorting), *Actus* (news), a page for each game, and a wishlist.
-- **Purchases** in MAD, plus the **Abonnement Diamant** (30 days, gives access to the whole catalogue; games marked `diamond_only` are only available with it).
+- **Purchases** in MAD, plus three subscriptions, each billed every 1, 3 or 12 months:
+
+  | | Diamant | Gold | Essentiel |
+  |---|---|---|---|
+  | 1 / 3 / 12 months | 6 / 18 / 50 MAD | 3 / 6 / 25 MAD | 1 / 3 / 8 MAD |
+  | Games included | All, including early access (`diamond_only`) | All except early access | Up to 3 games the member picks |
+  | Battle Pass, exclusive skins | ✓ | ✓ | |
+  | Member badge, member offers, online multiplayer | ✓ | ✓ | ✓ |
+  | Exclusive profile avatars and backgrounds, browser play | ✓ | | |
+
+  Prices and the feature table live in `PLAN_PRICES` and `PLAN_FEATURES` in `server/src/index.ts`. Picking another plan replaces the current one right away. Essentiel members pick their games from each game's page, and can remove one to pick another.
+- **Administration** (admin accounts only, in the sidebar): create, edit and delete games and news, and give or remove admin rights.
 - **Library**: download with progress and cancel, automatic unzip, *Jouer*, playtime, updates when the version changes, uninstall, "Localiser" a game that is already installed.
 - Frameless window, single instance.
 
@@ -59,6 +70,13 @@ Invoke-RestMethod -Method Put -Uri "https://gru-launcher-api.yasser-mobiarchitec
 
 Raising `version` makes the launcher offer *Mettre à jour* to players who already installed the game. Other admin routes: `POST /api/admin/games`, `DELETE /api/admin/games/:id`, `POST /api/admin/news`, `DELETE /api/admin/news/:id`.
 
-### Payments
+### Payments: promo codes
 
-`PAYMENT_MODE = "demo"` (in `wrangler.jsonc`) grants purchases and subscriptions instantly, with no real payment. To take real payments, plug a provider (Stripe, CMI, PayPal…) into `processPayment()` in `server/src/index.ts`, ideally granting the purchase from the provider's webhook.
+There is no card payment. Every paid purchase, a game or a subscription, asks the player for a promo code. Free games need none. Admins create codes in the launcher under *Administration → Codes promo*. A code can be:
+
+- valid for everything, all games, all subscriptions, one game, or one subscription plan;
+- used once, a set number of times, or without limit;
+- given an expiry date and a note (who it was for);
+- disabled or deleted at any time. The list shows who used each code and for what.
+
+Routes: `GET/POST /api/admin/codes`, `PUT/DELETE /api/admin/codes/:id`. The checks live in `redeemCode()` in `server/src/index.ts`.

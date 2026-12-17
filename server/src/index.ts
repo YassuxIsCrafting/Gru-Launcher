@@ -1,16 +1,20 @@
 /**
  * Gru Launcher API — Cloudflare Worker + D1.
  *
- * Public:   GET  /api/health, /api/games, /api/games/:slug, /api/news, /api/subscription/plan
+ * Public:   GET  /api/health, /api/games, /api/games/:slug, /api/news, /api/subscription/plans
+ *                (/api/subscription/plan = Diamant only, kept for older launchers)
  * Auth:     POST /api/auth/check-email, /api/auth/register, /api/auth/login, /api/auth/logout,
  *                /api/auth/forgot, /api/auth/reset
  * User:     GET  /api/me, /api/library, /api/wishlist
- *           POST /api/games/:slug/purchase, /api/games/:slug/wishlist (toggle)
+ *           POST /api/games/:slug/purchase { code }, /api/games/:slug/wishlist (toggle)
  *           GET  /api/games/:slug/download
- *           POST /api/subscription/subscribe, /api/subscription/cancel
+ *           POST /api/subscription/subscribe { plan: essentiel|gold|diamant, months: 1|3|12, code }, /api/subscription/cancel
+ *           POST/DELETE /api/games/:slug/claim (Essentiel: up to 3 free games)
  * Admin:    (Authorization: Bearer <ADMIN_TOKEN> or an admin user session)
  *           GET/POST /api/admin/games, PUT/DELETE /api/admin/games/:id
- *           POST /api/admin/news, DELETE /api/admin/news/:id
+ *           POST /api/admin/news, PUT/DELETE /api/admin/news/:id
+ *           GET /api/admin/users, PUT /api/admin/users/:id { is_admin }
+ *           GET/POST /api/admin/codes, PUT/DELETE /api/admin/codes/:id (promo codes)
  */
 
 export interface Env {
@@ -19,8 +23,6 @@ export interface Env {
   ADMIN_TOKEN?: string;
   RESEND_API_KEY?: string;
   MAIL_FROM?: string;
-  PAYMENT_MODE?: string; // "demo" = purchases are granted instantly
-  DIAMANT_PRICE_MAD?: string;
 }
 
 type User = { id: number; email: string; display_name: string; is_admin: number; created_at: string };
@@ -166,22 +168,131 @@ async function requireAdmin(req: Request, env: Env) {
   throw new HttpError(403, 'Accès administrateur requis');
 }
 
+// ---------- subscription plans ----------
+type PlanId = 'essentiel' | 'gold' | 'diamant';
+const PLAN_IDS: PlanId[] = ['diamant', 'gold', 'essentiel']; // display order
+const isPlan = (p: unknown): p is PlanId => typeof p === 'string' && (PLAN_IDS as string[]).includes(p);
+const PLAN_NAME: Record<PlanId, string> = { essentiel: 'Essentiel', gold: 'Gold', diamant: 'Diamant' };
+/** Essentiel members pick up to this many games to play for free. */
+const ESSENTIEL_CLAIMS = 3;
+
+/** Price in MAD for each billing period, in months. */
+const PLAN_PRICES: Record<PlanId, Record<number, number>> = {
+  diamant: { 12: 50, 3: 18, 1: 6 },
+  gold: { 12: 25, 3: 6, 1: 3 },
+  essentiel: { 12: 8, 3: 3, 1: 1 },
+};
+const isMonths = (m: unknown): m is number => m === 1 || m === 3 || m === 12;
+
+/** Feature table, in display order. A string value replaces the label for that plan. */
+const PLAN_FEATURES: { key: string; label: string; plans: Partial<Record<PlanId, true | string>> }[] = [
+  { key: 'battle_pass', label: 'Battle Pass', plans: { diamant: true, gold: true } },
+  { key: 'exclusive_skins', label: 'Skins exclusifs', plans: { diamant: true, gold: true } },
+  { key: 'free_games', label: 'Jeux gratuits', plans: { diamant: true, gold: true, essentiel: `Jusqu'à ${ESSENTIEL_CLAIMS} jeux gratuits` } },
+  { key: 'member_badge', label: 'Badge de membre', plans: { diamant: true, gold: true, essentiel: true } },
+  { key: 'profile_cosmetics', label: "Fonds d'écran d'avatar et avatars exclusifs pour le profil", plans: { diamant: true } },
+  { key: 'member_offers', label: 'Offres membres', plans: { diamant: true, gold: true, essentiel: true } },
+  { key: 'early_access', label: 'Accès anticipé aux nouveaux jeux', plans: { diamant: true } },
+  { key: 'online_multiplayer', label: 'Multijoueur en ligne', plans: { diamant: true, gold: true, essentiel: true } },
+  { key: 'browser_play', label: 'Jeu dans le navigateur', plans: { diamant: true } },
+];
+
+const COLORS: Record<PlanId, { color: string; header_bg: string; header_fg: string }> = {
+  diamant: { color: '#2f7bff', header_bg: '#000000', header_fg: '#2f8bff' },
+  gold: { color: '#f8c53f', header_bg: '#f8c53f', header_fg: '#111111' },
+  essentiel: { color: '#e8e8ee', header_bg: '#ffffff', header_fg: '#111111' },
+};
+
+function plans(origin: string) {
+  return PLAN_IDS.map((id) => {
+    const p = PLAN_PRICES[id];
+    return {
+      plan: id,
+      name: `Abonnement ${PLAN_NAME[id]}`,
+      short: PLAN_NAME[id],
+      ...COLORS[id],
+      image_url: id === 'diamant' ? origin + '/images/diamant.webp' : '',
+      claim_limit: id === 'essentiel' ? ESSENTIEL_CLAIMS : null,
+      periods: [12, 3, 1].map((months) => ({
+        months,
+        price_mad: p[months],
+        // saving compared with paying the 1-month price every month
+        saving_pct: months === 1 ? 0 : Math.round((1 - p[months] / (p[1] * months)) * 100),
+        best_value: id === 'diamant' && months === 12,
+      })),
+      features: PLAN_FEATURES.map((f) => ({
+        key: f.key,
+        label: typeof f.plans[id] === 'string' ? (f.plans[id] as string) : f.label,
+        included: !!f.plans[id],
+      })),
+    };
+  });
+}
+
+/** Games a subscription includes: Diamant = all, Gold = all but early-access (diamond_only), Essentiel = claimed games. */
+function planCovers(plan: string | null | undefined, g: Record<string, any>, claimed: boolean) {
+  if (plan === 'diamant') return true;
+  if (g.diamond_only) return false;
+  if (plan === 'gold') return true;
+  return plan === 'essentiel' && claimed;
+}
+
+async function claimedIds(env: Env, userId: number) {
+  const { results } = await env.DB.prepare('SELECT game_id FROM subscription_claims WHERE user_id = ?').bind(userId).all<{ game_id: number }>();
+  return new Set(results.map((r) => r.game_id));
+}
+
 async function activeSubscription(env: Env, userId: number) {
   return env.DB.prepare(
-    `SELECT id, plan, price_mad, started_at, expires_at, cancelled FROM subscriptions
+    `SELECT id, plan, period_months, price_mad, started_at, expires_at, cancelled FROM subscriptions
       WHERE user_id = ? AND expires_at > datetime('now') ORDER BY expires_at DESC LIMIT 1`,
-  ).bind(userId).first<{ id: number; plan: string; price_mad: number; started_at: string; expires_at: string; cancelled: number }>();
+  ).bind(userId).first<{ id: number; plan: string; period_months: number; price_mad: number; started_at: string; expires_at: string; cancelled: number }>();
+}
+
+// ---------- promo codes ----------
+// There is no card payment: every paid purchase needs a promo code that an admin created.
+type PromoItem = { kind: 'game'; slug: string; label: string } | { kind: 'plan'; plan: string; label: string };
+const PROMO_SCOPES = ['all', 'games', 'plans', 'game', 'plan'] as const;
+const normCode = (c: unknown) => String(c ?? '').trim().toUpperCase();
+
+function randomCode() {
+  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I
+  const b = crypto.getRandomValues(new Uint8Array(8));
+  const s = [...b].map((x) => abc[x % abc.length]).join('');
+  return `GRU-${s.slice(0, 4)}-${s.slice(4)}`;
+}
+
+function scopeMatches(c: { scope: string; target: string | null }, item: PromoItem) {
+  switch (c.scope) {
+    case 'all': return true;
+    case 'games': return item.kind === 'game';
+    case 'plans': return item.kind === 'plan';
+    case 'game': return item.kind === 'game' && item.slug === c.target;
+    case 'plan': return item.kind === 'plan' && item.plan === c.target;
+    default: return false;
+  }
 }
 
 /**
- * Payment hook. With PAYMENT_MODE="demo" every payment succeeds instantly.
- * Plug a real provider (Stripe, CMI, PayPal...) here: create a checkout, then grant
- * ownership from the provider's webhook instead of synchronously.
+ * Checks the code and uses it up. Returns the payment reference and the statement that records
+ * who used it, to run with the purchase. Call it only once everything else about the purchase is valid.
  */
-async function processPayment(env: Env, _user: User, amountMad: number, _label: string) {
-  if (amountMad <= 0) return { ok: true, ref: 'free' };
-  if ((env.PAYMENT_MODE || 'demo') === 'demo') return { ok: true, ref: 'demo_' + randomHex(8) };
-  throw new HttpError(501, 'Aucun moyen de paiement configuré sur le serveur');
+async function redeemCode(env: Env, user: User, raw: unknown, item: PromoItem) {
+  const code = normCode(raw);
+  if (!code) throw new HttpError(400, 'Un code promo est nécessaire pour cet achat');
+  const c = await env.DB.prepare(
+    `SELECT *, (expires_at IS NOT NULL AND expires_at <= datetime('now')) AS expired FROM promo_codes WHERE code = ?`,
+  ).bind(code).first<any>();
+  if (!c || c.disabled) throw new HttpError(400, 'Code promo invalide');
+  if (c.expired) throw new HttpError(400, 'Ce code promo a expiré');
+  if (!scopeMatches(c, item)) throw new HttpError(400, `Ce code promo n'est pas valable pour ${item.label}`);
+  const r = await env.DB.prepare('UPDATE promo_codes SET uses = uses + 1 WHERE id = ? AND (max_uses = 0 OR uses < max_uses)').bind(c.id).run();
+  if (!r.meta.changes) throw new HttpError(400, 'Ce code promo a déjà été utilisé');
+  return {
+    ref: 'promo_' + code,
+    record: env.DB.prepare('INSERT INTO promo_redemptions (code_id, code, user_id, item) VALUES (?, ?, ?, ?)')
+      .bind(c.id, code, user.id, item.label),
+  };
 }
 
 async function sendMail(env: Env, to: string, subject: string, text: string) {
@@ -304,7 +415,11 @@ route('POST', '/api/auth/reset', async (req, env) => {
 route('GET', '/api/me', async (req, env) => {
   const u = await requireUser(req, env);
   const sub = await activeSubscription(env, u.id);
-  return json({ user: { ...u, is_admin: !!u.is_admin }, subscription: sub ? { ...sub, cancelled: !!sub.cancelled } : null });
+  const claims = sub?.plan === 'essentiel' ? (await claimedIds(env, u.id)).size : 0;
+  return json({
+    user: { ...u, is_admin: !!u.is_admin },
+    subscription: sub ? { ...sub, cancelled: !!sub.cancelled, claims, claim_limit: sub.plan === 'essentiel' ? ESSENTIEL_CLAIMS : null } : null,
+  });
 });
 
 route('PUT', '/api/me', async (req, env) => {
@@ -344,23 +459,26 @@ route('GET', '/api/games', async (req, env, _p, url) => {
   const user = await getUser(req, env);
   let owned = new Set<number>();
   let wish = new Set<number>();
+  let claimed = new Set<number>();
   if (user) {
     owned = new Set((await env.DB.prepare('SELECT game_id FROM purchases WHERE user_id = ?').bind(user.id).all<{ game_id: number }>()).results.map((r) => r.game_id));
     wish = new Set((await env.DB.prepare('SELECT game_id FROM wishlist WHERE user_id = ?').bind(user.id).all<{ game_id: number }>()).results.map((r) => r.game_id));
+    claimed = await claimedIds(env, user.id);
   }
-  return json({ games: results.map((g: any) => ({ ...gamePublic(g, url.origin), owned: owned.has(g.id), wishlisted: wish.has(g.id) })) });
+  return json({ games: results.map((g: any) => ({ ...gamePublic(g, url.origin), owned: owned.has(g.id), wishlisted: wish.has(g.id), claimed: claimed.has(g.id) })) });
 });
 
 route('GET', '/api/games/:slug', async (req, env, p, url) => {
   const g = await env.DB.prepare('SELECT * FROM games WHERE slug = ? AND published = 1').bind(p.slug).first<any>();
   if (!g) throw new HttpError(404, 'Jeu introuvable');
   const user = await getUser(req, env);
-  let owned = false, wishlisted = false;
+  let owned = false, wishlisted = false, claimed = false;
   if (user) {
     owned = !!(await env.DB.prepare('SELECT 1 FROM purchases WHERE user_id = ? AND game_id = ?').bind(user.id, g.id).first());
     wishlisted = !!(await env.DB.prepare('SELECT 1 FROM wishlist WHERE user_id = ? AND game_id = ?').bind(user.id, g.id).first());
+    claimed = (await claimedIds(env, user.id)).has(g.id);
   }
-  return json({ game: { ...gamePublic(g, url.origin), owned, wishlisted } });
+  return json({ game: { ...gamePublic(g, url.origin), owned, wishlisted, claimed } });
 });
 
 route('GET', '/api/news', async (_req, env, _p, url) => {
@@ -379,10 +497,15 @@ route('POST', '/api/games/:slug/purchase', async (req, env, p) => {
   const already = await env.DB.prepare('SELECT 1 FROM purchases WHERE user_id = ? AND game_id = ?').bind(u.id, g.id).first();
   if (already) throw new HttpError(409, 'Tu possèdes déjà ce jeu');
   if (g.diamond_only) throw new HttpError(403, 'Ce jeu est réservé aux membres Diamant');
-  const pay = await processPayment(env, u, g.price_mad, `Achat ${g.title}`);
+  // Free games need no code.
+  const b = await body<{ code?: string }>(req).catch(() => ({} as { code?: string }));
+  const pay = g.price_mad > 0
+    ? await redeemCode(env, u, b.code, { kind: 'game', slug: g.slug, label: g.title })
+    : { ref: 'free', record: null };
   await env.DB.batch([
     env.DB.prepare('INSERT INTO purchases (user_id, game_id, price_mad, payment_ref) VALUES (?, ?, ?, ?)').bind(u.id, g.id, g.price_mad, pay.ref),
     env.DB.prepare('DELETE FROM wishlist WHERE user_id = ? AND game_id = ?').bind(u.id, g.id),
+    ...(pay.record ? [pay.record] : []),
   ]);
   return json({ ok: true, payment_ref: pay.ref }, 201);
 });
@@ -390,13 +513,23 @@ route('POST', '/api/games/:slug/purchase', async (req, env, p) => {
 route('GET', '/api/library', async (req, env, _p, url) => {
   const u = await requireUser(req, env);
   const sub = await activeSubscription(env, u.id);
-  const sql = sub
-    ? `SELECT g.*, p.created_at AS acquired_at, CASE WHEN p.id IS NULL THEN 'diamant' ELSE 'purchase' END AS source
+  let results: any[];
+  if (sub) {
+    // source = 'purchase', or the plan id when the game comes from the subscription
+    const claimed = await claimedIds(env, u.id);
+    results = (await env.DB.prepare(
+      `SELECT g.*, p.created_at AS acquired_at, CASE WHEN p.id IS NULL THEN NULL ELSE 'purchase' END AS source
          FROM games g LEFT JOIN purchases p ON p.game_id = g.id AND p.user_id = ?1
-        WHERE g.published = 1 OR p.id IS NOT NULL ORDER BY g.sort_order, g.id`
-    : `SELECT g.*, p.created_at AS acquired_at, 'purchase' AS source
-         FROM purchases p JOIN games g ON g.id = p.game_id WHERE p.user_id = ?1 ORDER BY p.created_at DESC`;
-  const { results } = await env.DB.prepare(sql).bind(u.id).all<any>();
+        WHERE g.published = 1 OR p.id IS NOT NULL ORDER BY g.sort_order, g.id`,
+    ).bind(u.id).all<any>()).results
+      .filter((g) => g.source === 'purchase' || (g.published && planCovers(sub.plan, g, claimed.has(g.id))))
+      .map((g) => ({ ...g, source: g.source || sub.plan }));
+  } else {
+    results = (await env.DB.prepare(
+      `SELECT g.*, p.created_at AS acquired_at, 'purchase' AS source
+         FROM purchases p JOIN games g ON g.id = p.game_id WHERE p.user_id = ?1 ORDER BY p.created_at DESC`,
+    ).bind(u.id).all<any>()).results;
+  }
   return json({
     games: results.map((g) => ({ ...gamePublic(g, url.origin), owned: true, acquired_at: g.acquired_at, source: g.source })),
   });
@@ -426,40 +559,80 @@ route('GET', '/api/games/:slug/download', async (req, env, p, url) => {
   if (!g) throw new HttpError(404, 'Jeu introuvable');
   const owned = await env.DB.prepare('SELECT 1 FROM purchases WHERE user_id = ? AND game_id = ?').bind(u.id, g.id).first();
   const sub = owned ? null : await activeSubscription(env, u.id);
-  if (!owned && !sub) throw new HttpError(403, 'Tu ne possèdes pas ce jeu');
+  const claimed = !!sub && (await claimedIds(env, u.id)).has(g.id);
+  if (!owned && !planCovers(sub?.plan, g, claimed)) {
+    throw new HttpError(403, sub ? `Ce jeu n'est pas inclus dans ton abonnement ${isPlan(sub.plan) ? PLAN_NAME[sub.plan] : sub.plan}` : 'Tu ne possèdes pas ce jeu');
+  }
   if (!g.download_url) throw new HttpError(404, "Aucune version téléchargeable n'est encore disponible pour ce jeu");
   return json({ url: absolutize(g.download_url, url.origin), version: g.version, size: g.download_size, exe_path: g.exe_path, kind: g.install_kind || 'auto' });
 });
 
 // --- subscription
-const diamantPrice = (env: Env) => Number(env.DIAMANT_PRICE_MAD || '20');
+route('GET', '/api/subscription/plans', async (_req, _env, _p, url) => json({ plans: plans(url.origin) }));
 
-route('GET', '/api/subscription/plan', async (_req, env, _p, url) =>
-  json({
-    plan: 'diamant',
-    name: 'Abonnement Diamant',
-    price_mad: diamantPrice(env),
-    period_days: 30,
-    image_url: url.origin + '/images/diamant.webp',
-    perks: [
-      { icon: 'bolt', title: 'Accès Premium', text: 'à toutes les fonctionnalités' },
-      { icon: 'pad', title: 'Passe de combat intégré', text: 'avec skins' },
-      { icon: 'star', title: 'Contenus Inédits', text: 'réservés aux membres Diamant' },
-      { icon: 'lib', title: 'Tous les jeux', text: 'du catalogue inclus tant que tu es abonné' },
-    ],
-  }));
+// Older launchers only know Diamant, billed monthly.
+route('GET', '/api/subscription/plan', async (_req, _env, _p, url) => {
+  const d = plans(url.origin)[0];
+  return json({
+    plan: 'diamant', name: d.name, price_mad: PLAN_PRICES.diamant[1], period_days: 30, image_url: d.image_url,
+    perks: d.features.map((f) => ({ icon: 'star', title: f.label, text: '' })),
+  });
+});
 
 route('POST', '/api/subscription/subscribe', async (req, env) => {
   const u = await requireUser(req, env);
+  // Older launchers send no body: they mean Diamant, 1 month.
+  const b = await body<{ plan?: string; months?: number; code?: string }>(req).catch(() => ({} as { plan?: string; months?: number; code?: string }));
+  const plan = b.plan ?? 'diamant';
+  const months = b.months ?? 1;
+  if (!isPlan(plan)) throw new HttpError(400, 'Abonnement inconnu');
+  if (!isMonths(months)) throw new HttpError(400, 'Durée invalide (1, 3 ou 12 mois)');
+  const name = `Abonnement ${PLAN_NAME[plan]}`;
   const cur = await activeSubscription(env, u.id);
-  if (cur && !cur.cancelled) throw new HttpError(409, 'Tu es déjà membre Diamant');
-  const price = diamantPrice(env);
-  const pay = await processPayment(env, u, price, 'Abonnement Diamant');
-  await env.DB.prepare(
-    `INSERT INTO subscriptions (user_id, plan, price_mad, payment_ref, expires_at)
-     VALUES (?, 'diamant', ?, ?, datetime(COALESCE(?, 'now'), '+30 days'))`,
-  ).bind(u.id, price, pay.ref, cur?.expires_at ?? null).run();
+  if (cur && cur.plan === plan && !cur.cancelled) throw new HttpError(409, `Tu as déjà l'${name}`);
+  const price = PLAN_PRICES[plan][months];
+  const pay = await redeemCode(env, u, b.code, { kind: "plan", plan, label: `${name} (${months} mois)` });
+  // Same plan (re-activating a cancelled one): extend from the current end date.
+  // Different plan: the new plan replaces the current one right away.
+  const from = cur && cur.plan === plan ? cur.expires_at : null;
+  const stmts: D1PreparedStatement[] = [];
+  if (cur && cur.plan !== plan) {
+    stmts.push(env.DB.prepare(
+      `UPDATE subscriptions SET cancelled = 1, expires_at = datetime('now') WHERE user_id = ? AND expires_at > datetime('now')`,
+    ).bind(u.id));
+  }
+  stmts.push(env.DB.prepare(
+    `INSERT INTO subscriptions (user_id, plan, period_months, price_mad, payment_ref, expires_at)
+     VALUES (?, ?, ?, ?, ?, datetime(COALESCE(?, 'now'), ?))`,
+  ).bind(u.id, plan, months, price, pay.ref, from, `+${months} months`));
+  stmts.push(pay.record);
+  await env.DB.batch(stmts);
   return json({ ok: true, subscription: await activeSubscription(env, u.id) }, 201);
+});
+
+// Essentiel: pick up to ESSENTIEL_CLAIMS games to play for free while subscribed.
+route('POST', '/api/games/:slug/claim', async (req, env, p) => {
+  const u = await requireUser(req, env);
+  const sub = await activeSubscription(env, u.id);
+  if (sub?.plan !== 'essentiel') throw new HttpError(403, "Réservé aux membres Essentiel");
+  const g = await env.DB.prepare('SELECT * FROM games WHERE slug = ? AND published = 1').bind(p.slug).first<any>();
+  if (!g) throw new HttpError(404, 'Jeu introuvable');
+  if (g.diamond_only) throw new HttpError(403, 'Ce jeu est réservé aux membres Diamant');
+  const claimed = await claimedIds(env, u.id);
+  if (claimed.has(g.id)) throw new HttpError(409, 'Tu as déjà choisi ce jeu');
+  if (claimed.size >= ESSENTIEL_CLAIMS) {
+    throw new HttpError(409, `Tu as déjà choisi ${ESSENTIEL_CLAIMS} jeux gratuits. Retire-en un pour en choisir un autre.`);
+  }
+  await env.DB.prepare('INSERT INTO subscription_claims (user_id, game_id) VALUES (?, ?)').bind(u.id, g.id).run();
+  return json({ ok: true, claimed: claimed.size + 1, limit: ESSENTIEL_CLAIMS }, 201);
+});
+
+route('DELETE', '/api/games/:slug/claim', async (req, env, p) => {
+  const u = await requireUser(req, env);
+  const g = await env.DB.prepare('SELECT id FROM games WHERE slug = ?').bind(p.slug).first<{ id: number }>();
+  if (!g) throw new HttpError(404, 'Jeu introuvable');
+  await env.DB.prepare('DELETE FROM subscription_claims WHERE user_id = ? AND game_id = ?').bind(u.id, g.id).run();
+  return json({ ok: true });
 });
 
 route('POST', '/api/subscription/cancel', async (req, env) => {
@@ -486,6 +659,11 @@ function pickGame(b: Record<string, any>) {
   return out;
 }
 
+async function checkSlugFree(env: Env, slug: string, exceptId = 0) {
+  const taken = await env.DB.prepare('SELECT 1 FROM games WHERE slug = ? AND id != ?').bind(slug, exceptId).first();
+  if (taken) throw new HttpError(409, 'Ce slug est déjà utilisé par un autre jeu');
+}
+
 route('GET', '/api/admin/games', async (req, env) => {
   await requireAdmin(req, env);
   const { results } = await env.DB.prepare('SELECT * FROM games ORDER BY sort_order, id').all();
@@ -496,6 +674,7 @@ route('POST', '/api/admin/games', async (req, env) => {
   await requireAdmin(req, env);
   const f = pickGame(await body(req));
   if (!f.slug || !f.title) throw new HttpError(400, 'slug et title sont requis');
+  await checkSlugFree(env, f.slug);
   const keys = Object.keys(f);
   const r = await env.DB.prepare(`INSERT INTO games (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`)
     .bind(...keys.map((k) => f[k])).run();
@@ -507,6 +686,7 @@ route('PUT', '/api/admin/games/:id', async (req, env, p) => {
   const f = pickGame(await body(req));
   const keys = Object.keys(f);
   if (!keys.length) throw new HttpError(400, 'Aucun champ à modifier');
+  if (f.slug !== undefined) await checkSlugFree(env, f.slug, Number(p.id));
   await env.DB.prepare(`UPDATE games SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`)
     .bind(...keys.map((k) => f[k]), Number(p.id)).run();
   return json({ ok: true });
@@ -527,9 +707,105 @@ route('POST', '/api/admin/news', async (req, env) => {
   return json({ id: r.meta.last_row_id }, 201);
 });
 
+route('PUT', '/api/admin/news/:id', async (req, env, p) => {
+  await requireAdmin(req, env);
+  const b = await body<any>(req);
+  if (!b.title) throw new HttpError(400, 'title requis');
+  await env.DB.prepare('UPDATE news SET title = ?, summary = ?, body = ?, image_url = ?, game_id = ? WHERE id = ?')
+    .bind(b.title, b.summary || '', b.body || '', b.image_url || '', b.game_id || null, Number(p.id)).run();
+  return json({ ok: true });
+});
+
+route('GET', '/api/admin/users', async (req, env) => {
+  await requireAdmin(req, env);
+  const { results } = await env.DB.prepare(
+    `SELECT u.id, u.email, u.display_name, u.is_admin, u.created_at,
+            (SELECT COUNT(*) FROM purchases p WHERE p.user_id = u.id) AS purchases,
+            (SELECT s.plan FROM subscriptions s WHERE s.user_id = u.id AND s.expires_at > datetime('now')
+              ORDER BY s.expires_at DESC LIMIT 1) AS plan
+       FROM users u ORDER BY u.id`,
+  ).all<any>();
+  return json({ users: results.map((u) => ({ ...u, is_admin: !!u.is_admin })) });
+});
+
+route('PUT', '/api/admin/users/:id', async (req, env, p) => {
+  await requireAdmin(req, env);
+  const b = await body<{ is_admin?: boolean }>(req);
+  if (typeof b.is_admin !== 'boolean') throw new HttpError(400, 'is_admin requis');
+  if (!b.is_admin) {
+    const me = await getUser(req, env);
+    if (me && me.id === Number(p.id)) throw new HttpError(400, 'Tu ne peux pas retirer tes propres droits admin');
+  }
+  await env.DB.prepare('UPDATE users SET is_admin = ? WHERE id = ?').bind(b.is_admin ? 1 : 0, Number(p.id)).run();
+  return json({ ok: true });
+});
+
 route('DELETE', '/api/admin/news/:id', async (req, env, p) => {
   await requireAdmin(req, env);
   await env.DB.prepare('DELETE FROM news WHERE id = ?').bind(Number(p.id)).run();
+  return json({ ok: true });
+});
+
+route('GET', '/api/admin/codes', async (req, env) => {
+  await requireAdmin(req, env);
+  const { results } = await env.DB.prepare(
+    `SELECT c.*, (c.expires_at IS NOT NULL AND c.expires_at <= datetime('now')) AS expired,
+            (SELECT group_concat(u.email || ' — ' || r.item, char(10)) FROM promo_redemptions r
+               LEFT JOIN users u ON u.id = r.user_id WHERE r.code_id = c.id) AS used_by
+       FROM promo_codes c ORDER BY c.id DESC`,
+  ).all<any>();
+  return json({ codes: results.map((c) => ({ ...c, disabled: !!c.disabled, expired: !!c.expired, used_by: c.used_by ? String(c.used_by).split('\n') : [] })) });
+});
+
+route('POST', '/api/admin/codes', async (req, env) => {
+  await requireAdmin(req, env);
+  const b = await body<{ count?: number; code?: string; scope?: string; target?: string; max_uses?: number; expires_on?: string; note?: string }>(req);
+  const count = Math.floor(Number(b.count ?? 1));
+  if (!(count >= 1 && count <= 100)) throw new HttpError(400, 'Nombre de codes : entre 1 et 100');
+  const scope = b.scope ?? 'all';
+  if (!(PROMO_SCOPES as readonly string[]).includes(scope)) throw new HttpError(400, 'Portée invalide');
+  let target: string | null = null;
+  if (scope === 'game') {
+    target = String(b.target ?? '');
+    if (!(await env.DB.prepare('SELECT 1 FROM games WHERE slug = ?').bind(target).first())) throw new HttpError(400, 'Jeu introuvable');
+  } else if (scope === 'plan') {
+    if (!isPlan(b.target)) throw new HttpError(400, 'Abonnement inconnu');
+    target = b.target;
+  }
+  const maxUses = Math.floor(Number(b.max_uses ?? 1));
+  if (!(maxUses >= 0)) throw new HttpError(400, "Nombre d'utilisations invalide");
+  let expires: string | null = null;
+  if (b.expires_on) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(b.expires_on)) throw new HttpError(400, "Date d'expiration invalide");
+    expires = `${b.expires_on} 23:59:59`;
+  }
+  let codes: string[];
+  if (b.code && normCode(b.code)) {
+    if (count !== 1) throw new HttpError(400, 'Un code personnalisé ne peut être créé qu’une fois');
+    const c = normCode(b.code);
+    if (!/^[A-Z0-9-]{3,32}$/.test(c)) throw new HttpError(400, 'Code : 3 à 32 lettres, chiffres ou tirets');
+    if (await env.DB.prepare('SELECT 1 FROM promo_codes WHERE code = ?').bind(c).first()) throw new HttpError(409, 'Ce code existe déjà');
+    codes = [c];
+  } else {
+    codes = Array.from({ length: count }, randomCode);
+  }
+  await env.DB.batch(codes.map((c) => env.DB.prepare(
+    'INSERT INTO promo_codes (code, scope, target, max_uses, expires_at, note) VALUES (?, ?, ?, ?, ?, ?)',
+  ).bind(c, scope, target, maxUses, expires, String(b.note ?? '').slice(0, 200))));
+  return json({ codes }, 201);
+});
+
+route('PUT', '/api/admin/codes/:id', async (req, env, p) => {
+  await requireAdmin(req, env);
+  const b = await body<{ disabled?: boolean }>(req);
+  if (typeof b.disabled !== 'boolean') throw new HttpError(400, 'disabled requis');
+  await env.DB.prepare('UPDATE promo_codes SET disabled = ? WHERE id = ?').bind(b.disabled ? 1 : 0, Number(p.id)).run();
+  return json({ ok: true });
+});
+
+route('DELETE', '/api/admin/codes/:id', async (req, env, p) => {
+  await requireAdmin(req, env);
+  await env.DB.prepare('DELETE FROM promo_codes WHERE id = ?').bind(Number(p.id)).run();
   return json({ ok: true });
 });
 

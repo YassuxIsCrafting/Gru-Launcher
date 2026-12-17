@@ -43,6 +43,9 @@ const ICON = {
   pad: '<svg viewBox="0 0 24 24"><path d="M6 8h12a4 4 0 0 1 4 4v1a4 4 0 0 1-7 2.6L14 15h-4l-1 .6A4 4 0 0 1 2 13v-1a4 4 0 0 1 4-4z"/><path d="M7 11v3M5.5 12.5h3"/><circle cx="16" cy="11.5" r=".6"/><circle cx="18" cy="13.5" r=".6"/></svg>',
   star: '<svg viewBox="0 0 24 24"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.3 6.1 20.5l1.2-6.5L2.5 9.4l6.6-.9z"/></svg>',
   lib: '<svg viewBox="0 0 24 24"><path d="M4 4h4v16H4zM10 4h4v16h-4zM16 5l4 1-3 15-4-1z"/></svg>',
+  check: '<svg viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg>',
+  ban: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg>',
+  shield: '<svg viewBox="0 0 24 24"><path d="M12 2.5l8 3v6c0 5-3.4 8.7-8 10-4.6-1.3-8-5-8-10v-6l8-3z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>',
   logout: '<svg viewBox="0 0 24 24"><path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h11"/></svg>',
 };
 
@@ -52,7 +55,7 @@ const S = {
   token: null,
   user: null,
   sub: null,
-  plan: null,
+  plans: null,
   games: [],
   installed: {},
   downloads: {},
@@ -60,7 +63,24 @@ const S = {
   route: { name: 'discover', params: {} },
   history: [],
 };
-const isDiamant = () => !!S.sub;
+// Subscription tiers: essentiel < gold < diamant
+const PLAN_NAME = { essentiel: 'Essentiel', gold: 'Gold', diamant: 'Diamant' };
+const subPlan = () => (S.sub ? (PLAN_NAME[S.sub.plan] ? S.sub.plan : 'diamant') : null);
+const subName = () => PLAN_NAME[subPlan()] || '';
+/** True if the current subscription includes game g. */
+// Diamant: every game. Gold: all but early-access (diamond_only) games. Essentiel: the games the member chose.
+const covers = (g) => {
+  const p = subPlan();
+  if (!p) return false;
+  if (p === 'diamant') return true;
+  if (g.diamond_only) return false;
+  return p === 'gold' || !!g.claimed;
+};
+const claimsLeft = () => (S.sub?.claim_limit ?? 0) - (S.sub?.claims ?? 0);
+const canClaim = (g) => subPlan() === 'essentiel' && !g.owned && !g.claimed && !g.diamond_only;
+/** Image paths from the admin API are relative to the server ("/images/..."). */
+const absUrl = (u) => (u && u.startsWith('/') ? S.settings.apiUrl.replace(/\/$/, '') + u : u || '');
+const loadPlans = async () => (S.plans = (await api('/subscription/plans', { auth: false })).plans);
 
 // ---------------- API ----------------
 class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
@@ -339,6 +359,7 @@ const ROUTES = {
   downloads: { nav: 'downloads', render: viewDownloads },
   diamant: { nav: 'diamant', render: viewDiamant },
   settings: { nav: 'settings', render: viewSettings },
+  admin: { nav: 'admin', render: viewAdmin },
 };
 
 function startApp() {
@@ -391,19 +412,20 @@ function renderSidebar() {
     ${item('wishlist', 'heart', 'Liste de souhaits', 'wishlist')}
     ${item('downloads', 'download', 'Téléchargements', 'downloads', nDl ? `<span class="sb-badge">${nDl}</span>` : '')}
     <div class="sb-spacer"></div>
-    ${isDiamant()
-      ? item('diamant', 'diamond', 'Membre Diamant', 'diamant')
-      : `<button class="sb-diamant" data-go="diamant"><div class="t">◆ DIAMANT</div><div class="s">Tous les jeux, skins et contenus inédits.</div></button>`}
+    ${S.sub
+      ? item('diamant', 'diamond', `Membre ${subName()}`, 'diamant')
+      : `<button class="sb-diamant" data-go="diamant"><div class="t">◆ ABONNEMENTS</div><div class="s">Essentiel, Gold ou Diamant : des jeux inclus chaque mois.</div></button>`}
+    ${u.is_admin ? item('admin', 'shield', 'Administration', 'admin') : ''}
     ${item('settings', 'settings', 'Paramètres', 'settings')}
     <div class="sb-sep"></div>
     <div class="sb-user" id="sb-user" title="Compte">
-      <div class="avatar ${isDiamant() ? 'diamant' : ''}">${esc((u.display_name || '?')[0].toUpperCase())}</div>
+      <div class="avatar ${S.sub ? `sub-${subPlan()}` : ''}">${esc((u.display_name || '?')[0].toUpperCase())}</div>
       <div><div class="n">${esc(u.display_name)}</div><div class="e">${esc(u.email)}</div></div>
     </div>`;
   $$('#sidebar [data-go]').forEach((b) => (b.onclick = () => go(b.dataset.go)));
   $('#sb-user').onclick = (e) => popMenu(e.currentTarget, [
     { label: 'Paramètres du compte', onClick: () => go('settings') },
-    { label: 'Abonnement Diamant', onClick: () => go('diamant') },
+    { label: 'Abonnements', onClick: () => go('diamant') },
     { label: 'Se déconnecter', danger: true, onClick: () => logout() },
   ]);
 }
@@ -442,7 +464,7 @@ async function refreshLocal() {
 }
 
 // ---------------- action button (buy / install / play) ----------------
-function ownsGame(g) { return g.owned || isDiamant(); }
+function ownsGame(g) { return g.owned || covers(g); }
 
 function actionHtml(g, { compact = false } = {}) {
   const d = S.downloads[g.slug];
@@ -483,6 +505,13 @@ async function doAction(act, slug, btn) {
   try {
     if (act === 'buy') return checkout(g);
     if (act === 'diamant') return go('diamant');
+    if (act === 'claim' || act === 'unclaim') {
+      btn && (btn.disabled = true);
+      await api(`/games/${encodeURIComponent(slug)}/claim`, { method: act === 'claim' ? 'POST' : 'DELETE' });
+      await loadSession();
+      toast(act === 'claim' ? `${g.title} est inclus dans ton abonnement Essentiel` : `${g.title} retiré de tes jeux Essentiel`, 'ok');
+      return rerender();
+    }
     if (act === 'install') return installGame(g);
     if (act === 'cancel') return window.gru.games.cancel(slug);
     if (act === 'play') {
@@ -513,20 +542,41 @@ async function installGame(g) {
   }
 }
 
+/** Promo code input shown in every paid checkout. Codes are handed out by the Gru team. */
+const promoField = () => `<div class="field promo-field"><label for="promo">Code promo</label>
+  <input class="input" id="promo" placeholder="GRU-XXXX-XXXX" autocomplete="off" spellcheck="false"/>
+  <small>Chaque achat nécessite un code promo. Demande-le à l'équipe Gru.</small></div>`;
+/** Reads the code; returns null (and flags the field) when it is empty. */
+function readPromo(m) {
+  const el = $('#promo', m);
+  const code = el.value.trim().toUpperCase();
+  if (!code) { el.classList.add('error'); el.focus(); toast('Entre ton code promo', 'error'); return null; }
+  return code;
+}
+function wirePromo(m, submit) {
+  const el = $('#promo', m);
+  el.addEventListener('input', () => el.classList.remove('error'));
+  el.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  setTimeout(() => el.focus(), 50);
+}
+
 function checkout(g) {
+  const free = Number(g.price_mad) === 0;
   modal(`
     <h2>Paiement</h2>
     <div class="checkout-item"><img src="${attr(g.cover_url)}" alt=""/><div><div style="font-weight:700;font-size:16px">${esc(g.title)}</div>
       <div class="muted" style="margin-top:4px">${esc(g.developer || '')}</div></div></div>
     <div class="checkout-total"><span>Total</span><span>${price(g.price_mad)}</span></div>
-    <div class="demo-note">Mode démo : aucun paiement réel n'est effectué tant qu'un moyen de paiement n'est pas branché sur le serveur.</div>
+    ${free ? '' : promoField()}
     <div class="modal-actions"><button class="btn ghost" id="c">Annuler</button><button class="btn primary" id="ok">Confirmer l'achat</button></div>`,
   (m, close) => {
     $('#c', m).onclick = close;
-    $('#ok', m).onclick = async () => {
+    const submit = async () => {
+      const code = free ? '' : readPromo(m);
+      if (code === null) return;
       const b = $('#ok', m); setBusy(b, true);
       try {
-        await api(`/games/${encodeURIComponent(g.slug)}/purchase`, { method: 'POST' });
+        await api(`/games/${encodeURIComponent(g.slug)}/purchase`, { method: 'POST', body: { code } });
         g.owned = true; g.wishlisted = false;
         const s = S.games.find((x) => x.slug === g.slug); if (s) s.owned = true;
         close();
@@ -535,6 +585,8 @@ function checkout(g) {
         if (S.route.name === 'game') rerender();
       } catch (err) { toast(err.message, 'error'); setBusy(b, false, "Confirmer l'achat"); }
     };
+    $('#ok', m).onclick = submit;
+    if (!free) wirePromo(m, submit);
   });
 }
 
@@ -595,7 +647,7 @@ const card = (g) => `
       ${!g.owned ? `<button class="wish-btn ${g.wishlisted ? 'on' : ''}" data-wish="${attr(g.slug)}" title="Liste de souhaits">${ICON.heart}</button>` : ''}
     </div>
     <div class="meta"><div class="k">${esc(g.genres[0] || 'Jeu')}</div><div class="t">${esc(g.title)}</div>
-      <div class="p">${g.owned ? 'Dans ta bibliothèque' : isDiamant() ? 'Inclus avec Diamant' : price(g.price_mad)}</div></div>
+      <div class="p">${g.owned ? 'Dans ta bibliothèque' : covers(g) ? `Inclus avec ${subName()}` : price(g.price_mad)}</div></div>
   </div>`;
 
 function heroTitle(g) {
@@ -605,8 +657,8 @@ function heroTitle(g) {
 }
 
 async function viewDiscover() {
-  const [games, plan] = await Promise.all([loadGames(), S.plan || api('/subscription/plan', { auth: false })]);
-  S.plan = plan;
+  const [games, plans] = await Promise.all([loadGames(), S.plans || loadPlans()]);
+  const plan = plans.find((x) => x.plan === 'diamant') || plans[plans.length - 1];
   remember(games);
   const featured = games.filter((g) => g.featured).slice(0, 6);
   const heroGames = featured.length ? featured : games.slice(0, 6);
@@ -637,7 +689,7 @@ async function viewDiscover() {
     </div>
     <div class="promo-row">
       <div class="diamant-card" data-goto="diamant">
-        <img src="${attr(plan.image_url)}" alt="Abonnement Diamant"/>
+        <img src="${attr(plan.image_url)}" alt="Abonnements"/>
         <button class="btn white">Voir plus</button>
       </div>
       <div class="mini-list">${minis}</div>
@@ -747,9 +799,14 @@ async function viewGame({ slug }) {
       <div class="buy-box" data-slug="${attr(g.slug)}">
         <img src="${attr(g.cover_url)}" alt=""/>
         ${g.owned ? '<div class="pill owned" style="margin-bottom:12px">Dans ta bibliothèque</div>'
-          : isDiamant() ? '<div class="pill diamant" style="margin-bottom:12px">◆ Inclus avec Diamant</div>'
+          : covers(g) ? `<div class="pill ${subPlan()}" style="margin-bottom:12px">◆ Inclus avec ${subName()}</div>`
+          : !g.diamond_only && !S.sub ? `<div class="price">${price(g.price_mad)}</div><div class="muted" style="margin:-6px 0 12px;font-size:12px">ou inclus avec Gold et Diamant</div>`
           : `<div class="price">${price(g.price_mad)}</div>`}
         <span class="act" data-slug="${attr(g.slug)}">${actionHtml(g)}</span>
+        ${canClaim(g) ? (claimsLeft() > 0
+          ? `<button class="btn plan-cta go" style="--plan:#e8e8ee" data-act="claim">Choisir avec Essentiel (${claimsLeft()} restant${claimsLeft() > 1 ? 's' : ''})</button>`
+          : '<div class="muted" style="font-size:12px;margin-bottom:10px">Tu as choisi tes 3 jeux Essentiel. Retires-en un pour choisir celui-ci.</div>') : ''}
+        ${subPlan() === 'essentiel' && g.claimed && !g.owned ? '<button class="btn ghost" data-act="unclaim">Retirer de mes jeux Essentiel</button>' : ''}
         ${!g.owned ? `<button class="btn ghost" data-wish="${attr(g.slug)}">${g.wishlisted ? '♥ Dans ta liste de souhaits' : '♡ Ajouter à la liste de souhaits'}</button>` : ''}
         ${inst ? `<button class="btn ghost" data-menu="${attr(g.slug)}">Gérer</button>` : ''}
         <div style="margin-top:8px">
@@ -778,7 +835,7 @@ async function viewLibrary() {
         const inst = S.installed[g.slug];
         return `<div class="card lib-card" data-slug="${attr(g.slug)}">
           <div class="cover" data-game="${attr(g.slug)}"><img src="${attr(g.cover_url)}" alt=""/>
-            ${g.source === 'diamant' ? '<span class="pill diamant">◆ Diamant</span>' : ''}
+            ${PLAN_NAME[g.source] ? `<span class="pill ${g.source}">◆ ${PLAN_NAME[g.source]}</span>` : ''}
             ${inst ? `<div class="play-overlay" data-act="play"><div class="circle">${ICON.play}</div></div>` : ''}</div>
           <div class="meta"><div class="row"><div style="min-width:0"><div class="t" style="margin:0">${esc(g.title)}</div>
             <div class="sub">${inst ? duration(inst.playtime) : 'Non installé'}</div></div>
@@ -856,45 +913,87 @@ function updateDownloadRow(p) {
 }
 
 async function viewDiamant() {
-  const [plan, me] = await Promise.all([api('/subscription/plan', { auth: false }), api('/me')]);
-  S.plan = plan; S.sub = me.subscription; renderSidebar();
-  const sub = S.sub;
+  const [plans, me] = await Promise.all([loadPlans(), api('/me')]);
+  S.sub = me.subscription; renderSidebar();
+  const sub = S.sub, cur = subPlan();
+  // One period is selected at a time, across all cards (like radio buttons).
+  if (!S.planPick || (S.planPick.plan === cur && !sub.cancelled)) {
+    S.planPick = cur === 'diamant' && !sub.cancelled ? null : { plan: 'diamant', months: 12 };
+  }
+  const pick = S.planPick;
+  const periodLabel = (m) => (m === 1 ? '1 mois' : `${m} mois`);
+  const every = (m) => (m === 1 ? 'par mois' : `tous les ${m} mois`);
+  const planCard = (p) => {
+    const mine = cur === p.plan;
+    const active = mine && !sub.cancelled;
+    const chosen = pick?.plan === p.plan;
+    const periods = active ? '' : `<div class="plan-periods">${p.periods.map((x) => `
+        <button class="period ${chosen && pick.months === x.months ? 'on' : ''}" data-pick="${p.plan}" data-months="${x.months}">
+          ${x.best_value ? '<span class="best">Meilleure offre</span>' : ''}
+          <div class="pt">${periodLabel(x.months)}</div>
+          <div class="pp"><b>${price(x.price_mad)}</b> ${every(x.months)}</div>
+          ${x.saving_pct > 0 ? `<div class="ps">−${x.saving_pct} % par rapport au paiement mensuel</div>` : ''}
+          <span class="radio"></span>
+        </button>`).join('')}</div>`;
+    const claims = active && p.plan === 'essentiel'
+      ? `<div class="plan-note">${sub.claims}/${sub.claim_limit} jeux gratuits choisis. Choisis-les depuis la page d'un jeu.</div>` : '';
+    const label = mine ? 'Réactiver' : !sub ? "S'abonner" : `Passer à ${esc(p.short)}`;
+    const btn = active
+      ? `<button class="btn danger plan-cta" data-cancel>Résilier l'abonnement</button>`
+      : `<button class="btn plan-cta ${chosen ? 'go' : ''} ${p.plan === 'diamant' ? 'fg-light' : ''}" data-sub="${p.plan}" ${chosen ? '' : 'disabled'}>${label}</button>`;
+    return `
+      <div class="plan-card ${mine ? 'mine' : ''}" style="--plan:${attr(p.color)};--head-bg:${attr(p.header_bg)};--head-fg:${attr(p.header_fg)}">
+        <div class="plan-head"><span>${esc(p.short.toUpperCase())}</span>${mine ? '<span class="plan-tag">Ton abonnement</span>' : ''}</div>
+        <div class="plan-body">
+          <ul class="plan-feats">${p.features.map((f) => `<li class="${f.included ? 'on' : 'off'}">${f.included ? ICON.check : ICON.ban}<span>${esc(f.label)}</span></li>`).join('')}</ul>
+          ${claims}${periods}${btn}
+        </div>
+      </div>`;
+  };
   return `
-    <div class="dm-hero">
-      <img src="${attr(plan.image_url)}" alt=""/>
-      <div style="flex:1">
-        ${sub ? `<div class="dm-status">◆ Tu es membre Diamant ${sub.cancelled ? "jusqu'au" : '· renouvellement le'} ${fmtDate(sub.expires_at)}${sub.cancelled ? ' (résilié)' : ''}</div>` : ''}
-        <div class="muted" style="letter-spacing:.3em;font-weight:700;font-size:12px">ABONNEMENT</div>
-        <h1>Diamant</h1>
-        <div class="muted">Le meilleur de Gru Launcher, en illimité.</div>
-        <div class="perks">${plan.perks.map((p) => `<div class="perk">${ICON[p.icon] || ICON.star}<div><b>${esc(p.title)}</b><span>${esc(p.text)}</span></div></div>`).join('')}</div>
-        <div class="price">${price(plan.price_mad)} <small>/ ${plan.period_days} jours</small></div>
-        ${!sub ? `<button class="btn diamant" id="sub" style="height:52px;padding:0 34px;font-size:16px">Devenir membre Diamant</button>`
-          : sub.cancelled ? `<button class="btn diamant" id="sub" style="height:52px;padding:0 34px;font-size:16px">Réactiver / prolonger</button>`
-          : `<button class="btn danger" id="cancel">Résilier l'abonnement</button>`}
-      </div>
-    </div>`;
+    <h1 class="page-title">Abonnements</h1>
+    ${sub ? `<div class="dm-status">◆ Tu es membre ${subName()} ${sub.cancelled ? "jusqu'au" : '· renouvellement le'} ${fmtDate(sub.expires_at)}${sub.cancelled ? ' (résilié)' : ''}</div>` : ''}
+    <div class="plans">${plans.map(planCard).join('')}</div>`;
 }
 ROUTES.diamant.mount = (view) => {
-  const sub = $('#sub', view), cancel = $('#cancel', view);
-  if (sub) sub.onclick = () => modal(`
-    <h2>Abonnement Diamant</h2>
-    <div class="checkout-item"><img src="${attr(S.plan.image_url)}" alt="" style="width:80px;height:80px"/><div><b>Diamant — ${S.plan.period_days} jours</b>
-      <div class="muted" style="margin-top:4px">Accès à tous les jeux du catalogue</div></div></div>
-    <div class="checkout-total"><span>Total</span><span>${price(S.plan.price_mad)}</span></div>
-    <div class="demo-note">Mode démo : aucun paiement réel n'est effectué tant qu'un moyen de paiement n'est pas branché sur le serveur.</div>
-    <div class="modal-actions"><button class="btn ghost" id="c">Annuler</button><button class="btn diamant" id="ok">S'abonner</button></div>`,
-  (m, close) => {
-    $('#c', m).onclick = close;
-    $('#ok', m).onclick = async () => {
-      setBusy($('#ok', m), true);
-      try { await api('/subscription/subscribe', { method: 'POST' }); close(); toast('Bienvenue dans le club Diamant ◆', 'ok'); rerender(); }
-      catch (err) { toast(err.message, 'error'); setBusy($('#ok', m), false, "S'abonner"); }
-    };
-  });
+  $$('[data-pick]', view).forEach((b) => (b.onclick = () => {
+    S.planPick = { plan: b.dataset.pick, months: Number(b.dataset.months) };
+    rerender();
+  }));
+  $$('[data-sub]', view).forEach((b) => (b.onclick = () => {
+    const p = S.plans.find((x) => x.plan === b.dataset.sub);
+    const per = p.periods.find((x) => x.months === S.planPick?.months);
+    if (!per) return;
+    const switching = S.sub && subPlan() !== p.plan;
+    const len = per.months === 1 ? '1 mois' : `${per.months} mois`;
+    modal(`
+    <h2>${esc(p.name)}</h2>
+    <div class="checkout-item" style="--plan:${attr(p.color)}"><div class="plan-gem">${ICON.diamond}</div>
+      <div><b>${esc(p.short)} — ${len}</b><div class="muted" style="margin-top:4px">${per.saving_pct > 0 ? `−${per.saving_pct} % par rapport au paiement mensuel` : 'Sans engagement'}</div></div></div>
+    ${switching ? `<p class="muted" style="margin:14px 0 0">${esc(p.short)} remplace ton abonnement ${subName()} dès maintenant, pour ${len}.</p>` : ''}
+    <div class="checkout-total"><span>Total</span><span>${price(per.price_mad)}</span></div>
+    ${promoField()}
+    <div class="modal-actions"><button class="btn ghost" id="c">Annuler</button><button class="btn plan-cta go ${p.plan === 'diamant' ? 'fg-light' : ''}" id="ok" style="--plan:${attr(p.color)}">S'abonner</button></div>`,
+    (m, close) => {
+      $('#c', m).onclick = close;
+      const submit = async () => {
+        const code = readPromo(m);
+        if (code === null) return;
+        setBusy($('#ok', m), true);
+        try {
+          await api('/subscription/subscribe', { method: 'POST', body: { plan: p.plan, months: per.months, code } });
+          S.planPick = null;
+          close(); toast(`Bienvenue dans le club ${p.short} ◆`, 'ok'); rerender();
+        } catch (err) { toast(err.message, 'error'); setBusy($('#ok', m), false, "S'abonner"); }
+      };
+      $('#ok', m).onclick = submit;
+      wirePromo(m, submit);
+    });
+  }));
+  const cancel = $('[data-cancel]', view);
   if (cancel) cancel.onclick = () => modal(`
-    <h2>Résilier Diamant ?</h2><p class="muted">Tu garderas tes avantages jusqu'au ${fmtDate(S.sub.expires_at)}. Les jeux achetés restent dans ta bibliothèque.</p>
-    <div class="modal-actions" style="margin-top:20px"><button class="btn ghost" id="c">Garder Diamant</button><button class="btn danger" id="ok">Résilier</button></div>`,
+    <h2>Résilier ${subName()} ?</h2><p class="muted">Tu garderas tes avantages jusqu'au ${fmtDate(S.sub.expires_at)}. Les jeux achetés restent dans ta bibliothèque.</p>
+    <div class="modal-actions" style="margin-top:20px"><button class="btn ghost" id="c">Garder ${subName()}</button><button class="btn danger" id="ok">Résilier</button></div>`,
   (m, close) => {
     $('#c', m).onclick = close;
     $('#ok', m).onclick = async () => {
@@ -902,6 +1001,304 @@ ROUTES.diamant.mount = (view) => {
       catch (err) { toast(err.message, 'error'); }
     };
   });
+};
+
+// ================= ADMIN =================
+const ADMIN_TABS = { games: 'Jeux', news: 'Actus', codes: 'Codes promo', users: 'Utilisateurs' };
+const GAME_FORM = [
+  ['Général', [
+    { k: 'title', label: 'Titre', req: true },
+    { k: 'slug', label: 'Identifiant (slug)', req: true, hint: 'minuscules et tirets, ex. sky-forge' },
+    { k: 'tagline', label: 'Accroche' },
+    { k: 'developer', label: 'Développeur' },
+    { k: 'genres', label: 'Genres', hint: 'séparés par des virgules' },
+    { k: 'price_mad', label: 'Prix (MAD)', type: 'number', step: '0.01' },
+    { k: 'release_date', label: 'Date de sortie', type: 'date' },
+    { k: 'accent_color', label: "Couleur d'accent", type: 'color' },
+    { k: 'description', label: 'Description courte', type: 'textarea', rows: 2, wide: true },
+    { k: 'long_description', label: 'Description longue', type: 'textarea', rows: 5, wide: true },
+  ]],
+  ['Images', [
+    { k: 'cover_url', label: 'Jaquette (URL)', hint: 'ex. /images/mon-jeu-cover.webp', wide: true },
+    { k: 'hero_url', label: 'Bannière (URL)', wide: true },
+    { k: 'logo_url', label: 'Logo (URL, optionnel)', wide: true },
+  ]],
+  ['Téléchargement', [
+    { k: 'download_url', label: 'URL du build', hint: 'lien GitHub Release (.zip, .exe ou setup)', wide: true },
+    { k: 'install_kind', label: "Type d'installation", type: 'select', options: { auto: 'Auto (selon le nom du fichier)', zip: 'Archive .zip', exe: '.exe portable', installer: 'Installateur (setup)' } },
+    { k: 'exe_path', label: 'Exécutable du jeu', hint: 'ex. SkyForge.exe' },
+    { k: 'version', label: 'Version', hint: 'augmenter pour proposer une mise à jour' },
+    { k: 'download_size', label: 'Taille (octets)', type: 'number' },
+  ]],
+  ['Boutique', [
+    { k: 'sort_order', label: "Ordre d'affichage", type: 'number' },
+    { k: 'published', label: 'Publié dans la boutique', type: 'check' },
+    { k: 'featured', label: 'Mis en avant (carrousel)', type: 'check' },
+    { k: 'diamond_only', label: 'Accès anticipé (réservé Diamant)', type: 'check' },
+  ]],
+];
+const GAME_DEFAULTS = { price_mad: 0, version: '1.0.0', accent_color: '#33b8fa', install_kind: 'auto', sort_order: 0, published: 1, featured: 0, diamond_only: 0, download_size: 0, release_date: new Date().toISOString().slice(0, 10) };
+
+function formField(f, v) {
+  const id = `f-${f.k}`;
+  const val = v ?? '';
+  let input;
+  if (f.type === 'textarea') input = `<textarea class="input" id="${id}" rows="${f.rows || 3}">${esc(val)}</textarea>`;
+  else if (f.type === 'select') input = `<select class="input" id="${id}">${Object.entries(f.options).map(([o, l]) => `<option value="${o}" ${String(val) === o ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+  else if (f.type === 'check') return `<label class="adm-check"><input type="checkbox" id="${id}" ${val ? 'checked' : ''}/> ${esc(f.label)}</label>`;
+  else input = `<input class="input" id="${id}" type="${f.type || 'text'}" ${f.step ? `step="${f.step}"` : ''} value="${attr(val)}"/>`;
+  return `<div class="field ${f.wide ? 'wide' : ''}"><label for="${id}">${esc(f.label)}${f.req ? ' *' : ''}</label>${input}${f.hint ? `<small>${esc(f.hint)}</small>` : ''}</div>`;
+}
+
+function readForm(m, groups) {
+  const out = {};
+  for (const [, fields] of groups) for (const f of fields) {
+    const el = $(`#f-${f.k}`, m);
+    if (f.type === 'check') out[f.k] = el.checked;
+    else if (f.type === 'number') out[f.k] = el.value === '' ? 0 : Number(el.value);
+    else out[f.k] = el.value.trim();
+  }
+  return out;
+}
+
+const adminDone = (msg) => { gameCache.clear(); S.games = []; toast(msg, 'ok'); rerender(); };
+
+function confirmDelete(what, onYes) {
+  modal(`<h2>Supprimer ${esc(what)} ?</h2><p class="muted">Cette action est définitive.</p>
+    <div class="modal-actions" style="margin-top:20px"><button class="btn ghost" id="c">Annuler</button><button class="btn danger" id="ok">Supprimer</button></div>`,
+  (m, close) => {
+    $('#c', m).onclick = close;
+    $('#ok', m).onclick = async () => {
+      setBusy($('#ok', m), true);
+      try { await onYes(); close(); } catch (err) { toast(err.message, 'error'); setBusy($('#ok', m), false, 'Supprimer'); }
+    };
+  });
+}
+
+function editGame(g) {
+  const v = g || GAME_DEFAULTS;
+  modal(`<div class="adm-form"><h2>${g ? `Modifier « ${esc(g.title)} »` : 'Nouveau jeu'}</h2>
+    ${GAME_FORM.map(([title, fields]) => `<h3>${title}</h3><div class="adm-grid">${fields.map((f) => formField(f, v[f.k])).join('')}</div>`).join('')}
+    <div class="modal-actions adm-actions">${g ? '<button class="btn danger" id="del" style="margin-right:auto">Supprimer</button>' : ''}
+      <button class="btn ghost" id="c">Annuler</button><button class="btn primary" id="ok">Enregistrer</button></div></div>`,
+  (m, close) => {
+    $('#c', m).onclick = close;
+    if (g) $('#del', m).onclick = () => { close(); confirmDelete(`« ${g.title} »`, async () => { await api(`/admin/games/${g.id}`, { method: 'DELETE' }); adminDone('Jeu supprimé'); }); };
+    $('#ok', m).onclick = async () => {
+      const data = readForm(m, GAME_FORM);
+      if (!data.title || !data.slug) return toast('Le titre et le slug sont obligatoires', 'error');
+      setBusy($('#ok', m), true);
+      try {
+        await api(g ? `/admin/games/${g.id}` : '/admin/games', { method: g ? 'PUT' : 'POST', body: data });
+        close(); adminDone(g ? 'Jeu enregistré' : 'Jeu créé');
+      } catch (err) {
+        toast(/UNIQUE/i.test(err.message) ? 'Ce slug est déjà utilisé' : err.message, 'error');
+        setBusy($('#ok', m), false, 'Enregistrer');
+      }
+    };
+  });
+}
+
+function editNews(n, games) {
+  const v = n || {};
+  const NEWS_FORM = [['', [
+    { k: 'title', label: 'Titre', req: true, wide: true },
+    { k: 'summary', label: 'Résumé', type: 'textarea', rows: 2, wide: true },
+    { k: 'body', label: 'Article', type: 'textarea', rows: 7, wide: true },
+    { k: 'image_url', label: 'Image (URL)', hint: 'ex. /images/diamant.webp', wide: true },
+    { k: 'game_id', label: 'Jeu lié', type: 'select', wide: true, options: { '': '— Aucun —', ...Object.fromEntries(games.map((g) => [String(g.id), g.title])) } },
+  ]]];
+  modal(`<div class="adm-form"><h2>${n ? "Modifier l'actu" : 'Nouvelle actu'}</h2>
+    <div class="adm-grid">${NEWS_FORM[0][1].map((f) => formField(f, v[f.k])).join('')}</div>
+    <div class="modal-actions adm-actions"><button class="btn ghost" id="c">Annuler</button><button class="btn primary" id="ok">${n ? 'Enregistrer' : 'Publier'}</button></div></div>`,
+  (m, close) => {
+    $('#c', m).onclick = close;
+    $('#ok', m).onclick = async () => {
+      const data = readForm(m, NEWS_FORM);
+      if (!data.title) return toast('Le titre est obligatoire', 'error');
+      data.game_id = data.game_id ? Number(data.game_id) : null;
+      setBusy($('#ok', m), true);
+      try {
+        await api(n ? `/admin/news/${n.id}` : '/admin/news', { method: n ? 'PUT' : 'POST', body: data });
+        close(); adminDone(n ? 'Actu enregistrée' : 'Actu publiée');
+      } catch (err) { toast(err.message, 'error'); setBusy($('#ok', m), false, n ? 'Enregistrer' : 'Publier'); }
+    };
+  });
+}
+
+// ---------- admin: promo codes ----------
+const SCOPE_LABEL = { all: 'Tout (jeux et abonnements)', games: 'Tous les jeux', plans: 'Tous les abonnements', game: 'Un jeu précis', plan: 'Un abonnement précis' };
+
+function codeTarget(c) {
+  if (c.scope === 'game') return (S.adminGames || []).find((g) => g.slug === c.target)?.title || c.target;
+  if (c.scope === 'plan') return `Abonnement ${PLAN_NAME[c.target] || c.target}`;
+  return SCOPE_LABEL[c.scope] || c.scope;
+}
+
+async function copyText(text, msg = 'Copié') {
+  try { await navigator.clipboard.writeText(text); toast(msg, 'ok'); }
+  catch { toast('Impossible de copier', 'error'); }
+}
+
+async function adminCodesHtml() {
+  const [{ codes }, { games }] = await Promise.all([api('/admin/codes'), api('/admin/games')]);
+  S.adminCodes = codes; S.adminGames = games;
+  const status = (c) => c.disabled ? '<span class="pill">Désactivé</span>'
+    : c.expired ? '<span class="pill">Expiré</span>'
+    : c.max_uses && c.uses >= c.max_uses ? '<span class="pill">Épuisé</span>'
+    : '<span class="pill owned">Actif</span>';
+  return `<div class="toolbar"><span class="muted">${codes.length} code${codes.length > 1 ? 's' : ''} · chaque achat payant demande un code</span>
+      <button class="btn primary" data-new-codes>+ Créer des codes</button></div>
+    ${codes.length ? `<table class="adm-table"><thead><tr><th>Code</th><th>Valable pour</th><th>Utilisations</th><th>Expire</th><th>Statut</th><th></th></tr></thead><tbody>
+    ${codes.map((c) => `<tr>
+      <td><button class="code-chip" data-copy="${attr(c.code)}" title="Copier">${esc(c.code)}</button>
+        ${c.note ? `<div class="muted">${esc(c.note)}</div>` : ''}
+        ${c.used_by.length ? `<div class="muted" title="${attr(c.used_by.join('\n'))}">Utilisé par ${esc(c.used_by[0])}${c.used_by.length > 1 ? ` +${c.used_by.length - 1}` : ''}</div>` : ''}</td>
+      <td>${esc(codeTarget(c))}</td>
+      <td>${c.uses} / ${c.max_uses || '∞'}</td>
+      <td>${c.expires_at ? fmtDate(c.expires_at) : '<span class="muted">—</span>'}</td>
+      <td>${status(c)}</td>
+      <td style="white-space:nowrap;text-align:right">
+        <button class="btn ghost sm" data-toggle-code="${c.id}" data-to="${c.disabled ? 0 : 1}">${c.disabled ? 'Activer' : 'Désactiver'}</button>
+        <button class="btn danger sm" data-del-code="${c.id}">Supprimer</button></td>
+    </tr>`).join('')}</tbody></table>`
+    : '<div class="empty"><h3>Aucun code promo</h3>Crée des codes, puis donne-les aux joueurs pour qu’ils puissent acheter.</div>'}`;
+}
+
+function newCodes() {
+  const games = S.adminGames || [];
+  modal(`<div class="adm-form"><h2>Créer des codes promo</h2>
+    <div class="adm-grid">
+      <div class="field"><label for="cc-count">Nombre de codes</label><input class="input" id="cc-count" type="number" min="1" max="100" value="1"/></div>
+      <div class="field"><label for="cc-uses">Utilisations par code</label><input class="input" id="cc-uses" type="number" min="0" value="1"/><small>0 = illimité</small></div>
+      <div class="field"><label for="cc-scope">Valable pour</label><select class="input" id="cc-scope">
+        ${Object.entries(SCOPE_LABEL).map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select></div>
+      <div class="field" id="cc-target-wrap" hidden><label for="cc-target" id="cc-target-label">Jeu</label><select class="input" id="cc-target"></select></div>
+      <div class="field"><label for="cc-exp">Expire le (optionnel)</label><input class="input" id="cc-exp" type="date"/></div>
+      <div class="field"><label for="cc-code">Code personnalisé (optionnel)</label><input class="input" id="cc-code" placeholder="ex. NOEL2026" autocomplete="off"/><small>Laisse vide pour un code aléatoire</small></div>
+      <div class="field wide"><label for="cc-note">Note (optionnel)</label><input class="input" id="cc-note" placeholder="ex. pour Karim, gagnant du tournoi" maxlength="200"/></div>
+    </div>
+    <div class="modal-actions adm-actions"><button class="btn ghost" id="c">Annuler</button><button class="btn primary" id="ok">Créer</button></div></div>`,
+  (m, close) => {
+    const scope = $('#cc-scope', m), wrap = $('#cc-target-wrap', m), target = $('#cc-target', m);
+    scope.onchange = () => {
+      const k = scope.value;
+      wrap.hidden = k !== 'game' && k !== 'plan';
+      $('#cc-target-label', m).textContent = k === 'game' ? 'Jeu' : 'Abonnement';
+      target.innerHTML = k === 'game'
+        ? games.map((g) => `<option value="${attr(g.slug)}">${esc(g.title)}</option>`).join('')
+        : Object.entries(PLAN_NAME).map(([id, n]) => `<option value="${id}">${esc(n)}</option>`).join('');
+    };
+    $('#c', m).onclick = close;
+    $('#ok', m).onclick = async () => {
+      const k = scope.value;
+      const data = {
+        count: Number($('#cc-count', m).value || 1),
+        max_uses: Number($('#cc-uses', m).value || 0),
+        scope: k,
+        target: k === 'game' || k === 'plan' ? target.value : undefined,
+        expires_on: $('#cc-exp', m).value || undefined,
+        code: $('#cc-code', m).value.trim() || undefined,
+        note: $('#cc-note', m).value.trim(),
+      };
+      setBusy($('#ok', m), true);
+      try {
+        const { codes } = await api('/admin/codes', { method: 'POST', body: data });
+        close(); rerender(); showNewCodes(codes);
+      } catch (err) { toast(err.message, 'error'); setBusy($('#ok', m), false, 'Créer'); }
+    };
+  });
+}
+
+function showNewCodes(codes) {
+  modal(`<h2>${codes.length > 1 ? `${codes.length} codes créés` : 'Code créé'}</h2>
+    <p class="muted" style="margin-top:0">Donne ${codes.length > 1 ? 'ces codes' : 'ce code'} aux joueurs. Tu les retrouves à tout moment dans l'onglet Codes promo.</p>
+    <div class="code-list">${codes.map((c) => `<button class="code-chip" data-copy="${attr(c)}" title="Copier">${esc(c)}</button>`).join('')}</div>
+    <div class="modal-actions" style="margin-top:20px"><button class="btn ghost" id="all">Tout copier</button><button class="btn primary" id="c">OK</button></div>`,
+  (m, close) => {
+    $('#c', m).onclick = close;
+    $('#all', m).onclick = () => copyText(codes.join('\n'), codes.length > 1 ? 'Codes copiés' : 'Code copié');
+    $$('[data-copy]', m).forEach((b) => (b.onclick = () => copyText(b.dataset.copy, 'Code copié')));
+  });
+}
+
+function mountAdminCodes(view) {
+  const nb = $('[data-new-codes]', view);
+  if (nb) nb.onclick = newCodes;
+  $$('[data-copy]', view).forEach((b) => (b.onclick = () => copyText(b.dataset.copy, 'Code copié')));
+  $$('[data-toggle-code]', view).forEach((b) => (b.onclick = async () => {
+    setBusy(b, true);
+    try { await api(`/admin/codes/${b.dataset.toggleCode}`, { method: 'PUT', body: { disabled: b.dataset.to === '1' } }); rerender(); }
+    catch (err) { toast(err.message, 'error'); rerender(); }
+  }));
+  $$('[data-del-code]', view).forEach((b) => (b.onclick = () => {
+    const c = S.adminCodes.find((x) => x.id === Number(b.dataset.delCode));
+    confirmDelete(`le code ${c.code}`, async () => { await api(`/admin/codes/${c.id}`, { method: 'DELETE' }); toast('Code supprimé', 'ok'); rerender(); });
+  }));
+}
+
+async function viewAdmin({ tab = 'games' } = {}) {
+  if (!S.user?.is_admin) return `<div class="empty"><h3>Accès réservé aux administrateurs</h3></div>`;
+  const tabs = `<nav class="tabs adm-tabs">${Object.entries(ADMIN_TABS).map(([id, l]) => `<button class="tab ${tab === id ? 'active' : ''}" data-admtab="${id}">${l}</button>`).join('')}</nav>`;
+  let body = '';
+  if (tab === 'games') {
+    const { games } = await api('/admin/games');
+    S.adminGames = games;
+    body = `<div class="toolbar"><span class="muted">${games.length} jeu${games.length > 1 ? 'x' : ''}</span><button class="btn primary" data-new="game">+ Nouveau jeu</button></div>
+      <div class="adm-list">${games.map((g) => `
+        <button class="adm-row" data-edit-game="${g.id}">
+          <img src="${attr(absUrl(g.cover_url))}" alt=""/>
+          <div class="adm-main"><b>${esc(g.title)}</b><span>${esc(g.slug)} · v${esc(g.version)} · ${price(g.price_mad)}</span></div>
+          <div class="adm-pills">
+            ${g.published ? '<span class="pill owned">Publié</span>' : '<span class="pill">Brouillon</span>'}
+            ${g.featured ? '<span class="pill">En avant</span>' : ''}
+            ${g.diamond_only ? '<span class="pill diamant">◆ Accès anticipé</span>' : ''}
+            ${g.download_url ? '' : '<span class="pill" style="color:#f5c86b">Pas de build</span>'}
+          </div>
+        </button>`).join('') || '<div class="empty">Aucun jeu.</div>'}</div>`;
+  } else if (tab === 'news') {
+    const [{ news }, { games }] = await Promise.all([api('/news'), api('/admin/games')]);
+    S.adminNews = news; S.adminGames = games;
+    body = `<div class="toolbar"><span class="muted">${news.length} actu${news.length > 1 ? 's' : ''}</span><button class="btn primary" data-new="news">+ Nouvelle actu</button></div>
+      <div class="adm-list">${news.map((n) => `
+        <div class="adm-row">
+          ${n.image_url ? `<img src="${attr(n.image_url)}" alt=""/>` : '<div class="adm-ph"></div>'}
+          <div class="adm-main"><b>${esc(n.title)}</b><span>${fmtDate(n.published_at)}${n.game_title ? ` · ${esc(n.game_title)}` : ''}</span></div>
+          <div class="adm-pills"><button class="btn ghost sm" data-edit-news="${n.id}">Modifier</button><button class="btn danger sm" data-del-news="${n.id}">Supprimer</button></div>
+        </div>`).join('') || '<div class="empty">Aucune actu.</div>'}</div>`;
+  } else if (tab === 'codes') {
+    body = await adminCodesHtml();
+  } else {
+    const { users } = await api('/admin/users');
+    body = `<div class="toolbar"><span class="muted">${users.length} compte${users.length > 1 ? 's' : ''}</span></div>
+      <table class="adm-table"><thead><tr><th>Compte</th><th>Inscrit le</th><th>Abonnement</th><th>Achats</th><th>Admin</th></tr></thead><tbody>
+      ${users.map((u) => `<tr>
+        <td><b>${esc(u.display_name)}</b><div class="muted">${esc(u.email)}</div></td>
+        <td>${fmtDate(u.created_at)}</td>
+        <td>${u.plan ? `<span class="pill ${attr(u.plan)}">◆ ${esc(PLAN_NAME[u.plan] || u.plan)}</span>` : '<span class="muted">—</span>'}</td>
+        <td>${u.purchases}</td>
+        <td>${u.id === S.user.id ? '<span class="pill owned">Toi</span>'
+          : `<button class="btn ${u.is_admin ? 'danger' : 'ghost'} sm" data-admin-user="${u.id}" data-to="${u.is_admin ? 0 : 1}">${u.is_admin ? 'Retirer admin' : 'Rendre admin'}</button>`}</td>
+      </tr>`).join('')}</tbody></table>`;
+  }
+  return `<div class="toolbar"><h1 class="page-title">Administration</h1>${tabs}</div>${body}`;
+}
+ROUTES.admin.mount = (view, params) => {
+  mountAdminCodes(view);
+  $$('[data-admtab]', view).forEach((b) => (b.onclick = () => { S.route.params = { tab: b.dataset.admtab }; rerender(); }));
+  const nb = $('[data-new]', view);
+  if (nb) nb.onclick = () => (nb.dataset.new === 'game' ? editGame(null) : editNews(null, S.adminGames));
+  $$('[data-edit-game]', view).forEach((b) => (b.onclick = () => editGame(S.adminGames.find((g) => g.id === Number(b.dataset.editGame)))));
+  $$('[data-edit-news]', view).forEach((b) => (b.onclick = () => editNews(S.adminNews.find((n) => n.id === Number(b.dataset.editNews)), S.adminGames)));
+  $$('[data-del-news]', view).forEach((b) => (b.onclick = () => {
+    const n = S.adminNews.find((x) => x.id === Number(b.dataset.delNews));
+    confirmDelete(`l'actu « ${n.title} »`, async () => { await api(`/admin/news/${n.id}`, { method: 'DELETE' }); adminDone('Actu supprimée'); });
+  }));
+  $$('[data-admin-user]', view).forEach((b) => (b.onclick = async () => {
+    setBusy(b, true);
+    try { await api(`/admin/users/${b.dataset.adminUser}`, { method: 'PUT', body: { is_admin: b.dataset.to === '1' } }); toast('Droits mis à jour', 'ok'); rerender(); }
+    catch (err) { toast(err.message, 'error'); rerender(); }
+  }));
 };
 
 async function viewSettings() {
