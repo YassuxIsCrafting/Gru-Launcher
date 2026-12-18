@@ -65,6 +65,8 @@ The game calls `GET <GRU_API_URL>/api/game/me` with the header `Authorization: B
   "perks": { "battle_pass": true, "exclusive_skins": true, "online_multiplayer": true, "...": true } }
 ```
 
+**Giving the exclusive Battle Pass**: in *Administration → Joueurs Ile Éclair*, click *Offrir le passe* next to a player. The game then gets `perks.battle_pass: true` and `gifts: ["battle_pass"]` for that player, whatever their subscription. Routes: `GET /api/admin/games/:slug/players`, `PUT /api/admin/games/:slug/players/:id {perk: "battle_pass", given}`.
+
 In Unity, read the token with `System.Environment.GetEnvironmentVariable("GRU_GAME_TOKEN")`, then send the request with `UnityWebRequest`. With no token (the game was started outside the launcher), treat the player as a free player.
 
 Other member perks live in the launcher:

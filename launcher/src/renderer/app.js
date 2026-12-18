@@ -981,7 +981,8 @@ async function viewGame({ slug }) {
         <div class="tag">${esc(g.tagline)}</div>
         <div class="desc">${esc(g.description)}</div>
         <div class="genres">${g.genres.map((x) => `<span class="pill">${esc(x)}</span>`).join('')}
-          ${g.diamond_only ? '<span class="pill diamant">◆ Exclusivité Diamant</span>' : ''}</div>
+          ${g.diamond_only ? '<span class="pill diamant">◆ Exclusivité Diamant</span>' : ''}
+          ${(g.gifts || []).includes('battle_pass') ? '<span class="pill gift">🎁 Passe de combat exclusif offert</span>' : ''}</div>
         <div class="long">${esc(g.long_description).replace(/\n/g, '<br/>')}</div>
       </div>
       <div class="buy-box" data-slug="${attr(g.slug)}">
@@ -1185,7 +1186,9 @@ ROUTES.diamant.mount = (view) => {
 };
 
 // ================= ADMIN =================
-const ADMIN_TABS = { games: 'Jeux', news: 'Actus', codes: 'Codes de recharge', users: 'Utilisateurs' };
+/** The game whose players get their own admin tab (Battle Pass gifts). */
+const PLAYERS_GAME = { slug: 'ile-eclair', title: 'Ile Éclair' };
+const ADMIN_TABS = { games: 'Jeux', news: 'Actus', codes: 'Codes de recharge', players: `Joueurs ${PLAYERS_GAME.title}`, users: 'Utilisateurs' };
 const GAME_FORM = [
   ['Général', [
     { k: 'title', label: 'Titre', req: true },
@@ -1456,6 +1459,51 @@ function mountAdminCodes(view) {
   }));
 }
 
+// ---------- admin: players of one game (exclusive Battle Pass) ----------
+async function adminPlayersHtml() {
+  const { game, players } = await api(`/admin/games/${PLAYERS_GAME.slug}/players`);
+  S.adminPlayers = players;
+  const q = (S.adminPlayersQuery || '').toLowerCase();
+  const shown = players.filter((u) => !q || u.display_name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q));
+  const nOwn = players.filter((u) => u.owns).length, nGift = players.filter((u) => u.gifts.includes('battle_pass')).length;
+  return `<div class="toolbar"><span class="muted">${nOwn} joueur${nOwn > 1 ? 's' : ''} possède${nOwn > 1 ? 'nt' : ''} ${esc(game.title)} · ${nGift} passe${nGift > 1 ? 's' : ''} de combat offert${nGift > 1 ? 's' : ''}</span>
+      <input class="input" id="pl-search" placeholder="Chercher un joueur…" value="${attr(S.adminPlayersQuery || '')}" style="max-width:260px"/></div>
+    <p class="muted" style="margin:-4px 0 14px;font-size:12px">Le passe de combat exclusif offert ici est débloqué dans le jeu, quel que soit l'abonnement du joueur. Le jeu le voit dans <code>perks.battle_pass</code> et <code>gifts</code>.</p>
+    <table class="adm-table"><thead><tr><th>Joueur</th><th>${esc(game.title)}</th><th>Abonnement</th><th>Passe de combat</th><th></th></tr></thead><tbody>
+    ${shown.map((u) => {
+      const gift = u.gifts.includes('battle_pass');
+      return `<tr>
+        <td><div class="pl-who">${avatarHtml(u)}<div><b>${esc(u.display_name)}</b><div class="muted">${esc(u.email)}</div></div></div></td>
+        <td>${u.owns ? `<span class="pill owned">Possède (${esc(u.owned_by)})</span>` : '<span class="muted">Ne l\'a pas</span>'}</td>
+        <td>${u.plan ? `<span class="pill ${attr(u.plan)}">◆ ${esc(PLAN_NAME[u.plan] || u.plan)}</span>` : '<span class="muted">—</span>'}</td>
+        <td>${gift ? `<span class="pill gift">🎁 Offert${u.gifted_at ? ` le ${fmtDate(u.gifted_at)}` : ''}</span>`
+          : u.battle_pass_plan ? '<span class="pill">Inclus avec son abonnement</span>' : '<span class="muted">Non</span>'}</td>
+        <td style="text-align:right;white-space:nowrap">${gift
+          ? `<button class="btn danger sm" data-bp="${u.id}" data-to="0">Retirer</button>`
+          : `<button class="btn primary sm" data-bp="${u.id}" data-to="1">🎁 Offrir le passe</button>`}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="5" class="muted">Aucun joueur trouvé.</td></tr>'}</tbody></table>`;
+}
+
+function mountAdminPlayers(view) {
+  const search = $('#pl-search', view);
+  if (search) {
+    let t;
+    search.oninput = () => { clearTimeout(t); t = setTimeout(() => { S.adminPlayersQuery = search.value; rerender(); }, 250); };
+    if (S.adminPlayersQuery) { search.focus(); search.setSelectionRange(search.value.length, search.value.length); }
+  }
+  $$('[data-bp]', view).forEach((b) => (b.onclick = async () => {
+    const u = S.adminPlayers.find((x) => x.id === Number(b.dataset.bp));
+    const given = b.dataset.to === '1';
+    setBusy(b, true);
+    try {
+      await api(`/admin/games/${PLAYERS_GAME.slug}/players/${u.id}`, { method: 'PUT', body: { perk: 'battle_pass', given } });
+      toast(given ? `Passe de combat offert à ${u.display_name}` : `Passe de combat retiré à ${u.display_name}`, 'ok');
+      rerender();
+    } catch (err) { toast(err.message, 'error'); rerender(); }
+  }));
+}
+
 async function viewAdmin({ tab = 'games' } = {}) {
   if (!S.user?.is_admin) return `<div class="empty"><h3>Accès réservé aux administrateurs</h3></div>`;
   const tabs = `<nav class="tabs adm-tabs">${Object.entries(ADMIN_TABS).map(([id, l]) => `<button class="tab ${tab === id ? 'active' : ''}" data-admtab="${id}">${l}</button>`).join('')}</nav>`;
@@ -1487,6 +1535,8 @@ async function viewAdmin({ tab = 'games' } = {}) {
         </div>`).join('') || '<div class="empty">Aucune actu.</div>'}</div>`;
   } else if (tab === 'codes') {
     body = await adminCodesHtml();
+  } else if (tab === 'players') {
+    body = await adminPlayersHtml();
   } else {
     const { users } = await api('/admin/users');
     body = `<div class="toolbar"><span class="muted">${users.length} compte${users.length > 1 ? 's' : ''}</span></div>
@@ -1505,6 +1555,7 @@ async function viewAdmin({ tab = 'games' } = {}) {
 }
 ROUTES.admin.mount = (view, params) => {
   mountAdminCodes(view);
+  mountAdminPlayers(view);
   $$('[data-admtab]', view).forEach((b) => (b.onclick = () => { S.route.params = { tab: b.dataset.admtab }; rerender(); }));
   const nb = $('[data-new]', view);
   if (nb) nb.onclick = () => (nb.dataset.new === 'game' ? editGame(null) : editNews(null, S.adminGames));

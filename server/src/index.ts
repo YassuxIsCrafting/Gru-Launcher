@@ -16,6 +16,7 @@
  *           POST /api/admin/news, PUT/DELETE /api/admin/news/:id
  *           GET /api/admin/users, PUT /api/admin/users/:id { is_admin }
  *           GET/POST /api/admin/codes, PUT/DELETE /api/admin/codes/:id (wallet top-up codes)
+ *           GET /api/admin/games/:slug/players, PUT /api/admin/games/:slug/players/:id {perk, given} (gift a Battle Pass)
  *  Wallet:   GET /api/wallet, POST /api/wallet/redeem {code}; purchases and subscriptions are paid from it
  *           POST /api/admin/images (raw image body) -> served at GET /api/images/:id
  */
@@ -237,6 +238,13 @@ function planCovers(plan: string | null | undefined, g: Record<string, any>, cla
   if (g.diamond_only) return false;
   if (plan === 'gold') return true;
   return plan === 'essentiel' && claimed;
+}
+
+/** In-game items an admin can give a player for one game. */
+const GIFT_PERKS = ['battle_pass'] as const;
+async function giftsFor(env: Env, userId: number, gameId: number) {
+  const { results } = await env.DB.prepare('SELECT perk FROM game_grants WHERE user_id = ? AND game_id = ?').bind(userId, gameId).all<{ perk: string }>();
+  return results.map((r) => r.perk);
 }
 
 // ---------- member perks ----------
@@ -618,13 +626,17 @@ route('GET', '/api/game/me', async (req, env) => {
   const sub = await activeSubscription(env, s.user_id);
   const bought = !!(await env.DB.prepare('SELECT 1 FROM purchases WHERE user_id = ? AND game_id = ?').bind(s.user_id, s.game_id).first());
   const claimed = (await claimedIds(env, s.user_id)).has(s.game_id);
+  const gifts = await giftsFor(env, s.user_id, s.game_id);
+  const perks = perksFor(sub?.plan);
+  for (const g of gifts) perks[g] = true; // given by an admin, whatever the plan
   return json({
     player: { id: s.user_id, name: s.display_name, ...cosmetics(s, sub?.plan) },
     game: { slug: s.slug, title: s.title },
     owns_game: bought || planCovers(sub?.plan, s, claimed),
     plan: sub?.plan ?? null,
     plan_expires_at: sub?.expires_at ?? null,
-    perks: perksFor(sub?.plan),
+    perks,
+    gifts,
   });
 });
 
@@ -660,13 +672,14 @@ route('GET', '/api/games/:slug', async (req, env, p, url) => {
   const g = await env.DB.prepare('SELECT * FROM games WHERE slug = ? AND published = 1').bind(p.slug).first<any>();
   if (!g) throw new HttpError(404, 'Jeu introuvable');
   const user = await getUser(req, env);
-  let owned = false, wishlisted = false, claimed = false;
+  let owned = false, wishlisted = false, claimed = false, gifts: string[] = [];
   if (user) {
+    gifts = await giftsFor(env, user.id, g.id);
     owned = !!(await env.DB.prepare('SELECT 1 FROM purchases WHERE user_id = ? AND game_id = ?').bind(user.id, g.id).first());
     wishlisted = !!(await env.DB.prepare('SELECT 1 FROM wishlist WHERE user_id = ? AND game_id = ?').bind(user.id, g.id).first());
     claimed = (await claimedIds(env, user.id)).has(g.id);
   }
-  return json({ game: { ...gamePublic(g, url.origin), owned, wishlisted, claimed } });
+  return json({ game: { ...gamePublic(g, url.origin), owned, wishlisted, claimed, gifts } });
 });
 
 route('GET', '/api/news', async (req, env, _p, url) => {
@@ -914,6 +927,52 @@ route('GET', '/api/admin/users', async (req, env) => {
        FROM users u ORDER BY u.id`,
   ).all<any>();
   return json({ users: results.map((u) => ({ ...u, is_admin: !!u.is_admin })) });
+});
+
+// Players of one game, with what they own and the items given to them.
+route('GET', '/api/admin/games/:slug/players', async (req, env, p) => {
+  await requireAdmin(req, env);
+  const g = await env.DB.prepare('SELECT id, slug, title, diamond_only FROM games WHERE slug = ?').bind(p.slug).first<any>();
+  if (!g) throw new HttpError(404, 'Jeu introuvable');
+  const { results } = await env.DB.prepare(
+    `SELECT u.id, u.email, u.display_name, u.avatar, u.created_at,
+            (SELECT s.plan FROM subscriptions s WHERE s.user_id = u.id AND s.expires_at > datetime('now')
+              ORDER BY s.expires_at DESC LIMIT 1) AS plan,
+            EXISTS(SELECT 1 FROM purchases pu WHERE pu.user_id = u.id AND pu.game_id = ?1) AS bought,
+            EXISTS(SELECT 1 FROM subscription_claims c WHERE c.user_id = u.id AND c.game_id = ?1) AS claimed,
+            (SELECT group_concat(perk) FROM game_grants gg WHERE gg.user_id = u.id AND gg.game_id = ?1) AS gifts,
+            (SELECT MAX(created_at) FROM game_grants gg WHERE gg.user_id = u.id AND gg.game_id = ?1) AS gifted_at
+       FROM users u ORDER BY u.id`,
+  ).bind(g.id).all<any>();
+  const players = results.map((u) => {
+    const gifts = u.gifts ? String(u.gifts).split(',') : [];
+    const owns = !!u.bought || planCovers(u.plan, g, !!u.claimed);
+    return {
+      id: u.id, email: u.email, display_name: u.display_name, created_at: u.created_at, plan: u.plan,
+      owns, owned_by: u.bought ? 'achat' : owns ? 'abonnement' : null,
+      battle_pass_plan: perksFor(u.plan).battle_pass,
+      gifts, gifted_at: u.gifted_at,
+    };
+  });
+  // Players who have the game first, then everyone else.
+  players.sort((a, b) => Number(b.owns) - Number(a.owns) || a.id - b.id);
+  return json({ game: { slug: g.slug, title: g.title }, players });
+});
+
+route('PUT', '/api/admin/games/:slug/players/:id', async (req, env, p) => {
+  await requireAdmin(req, env);
+  const b = await body<{ perk?: string; given?: boolean }>(req);
+  const perk = b.perk ?? 'battle_pass';
+  if (!(GIFT_PERKS as readonly string[]).includes(perk)) throw new HttpError(400, 'Objet inconnu');
+  if (typeof b.given !== 'boolean') throw new HttpError(400, 'given requis');
+  const g = await env.DB.prepare('SELECT id FROM games WHERE slug = ?').bind(p.slug).first<{ id: number }>();
+  if (!g) throw new HttpError(404, 'Jeu introuvable');
+  const uid = Number(p.id);
+  if (!(await env.DB.prepare('SELECT 1 FROM users WHERE id = ?').bind(uid).first())) throw new HttpError(404, 'Joueur introuvable');
+  await env.DB.prepare(b.given
+    ? 'INSERT OR IGNORE INTO game_grants (user_id, game_id, perk) VALUES (?, ?, ?)'
+    : 'DELETE FROM game_grants WHERE user_id = ? AND game_id = ? AND perk = ?').bind(uid, g.id, perk).run();
+  return json({ ok: true });
 });
 
 route('PUT', '/api/admin/users/:id', async (req, env, p) => {
