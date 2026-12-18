@@ -443,3 +443,24 @@ button.sb-update:hover { background: rgba(51,184,250,.2); }
 .pf-tag { position: absolute; right: -2px; bottom: -2px; font-size: 11px; background: #0f0f13; color: #8fb7ff; border-radius: 10px; padding: 1px 5px; line-height: 1.4; }
 .pf-note { font-size: 12px; color: var(--muted); margin: 18px 0 0; }
 .pf-note a { color: #8fb7ff; }
+
+/* ---------- wallet ---------- */
+.sb-bal { margin-left: auto; font-size: 11px; font-weight: 700; color: #7ee8c2; white-space: nowrap; }
+.wallet-card { display: flex; justify-content: space-between; align-items: center; padding: 26px 28px; border-radius: 14px; margin-bottom: 18px;
+  background: linear-gradient(135deg, #0f3d33, #1d6b55 55%, #2f9a78); }
+.wallet-card .wl { font-size: 13px; color: rgba(255,255,255,.75); }
+.wallet-card .wb { font-size: 38px; font-weight: 800; margin-top: 4px; }
+.wallet-card svg { width: 64px; height: 64px; stroke: rgba(255,255,255,.55); fill: none; stroke-width: 1.4; }
+.wtx { display: flex; flex-direction: column; }
+.wtx-row { display: flex; justify-content: space-between; align-items: center; padding: 11px 0; border-top: 1px solid #2a2a31; font-size: 13px; }
+.wtx-row:first-child { border-top: 0; }
+.wtx-row .muted { font-size: 12px; margin-top: 2px; }
+.wtx-row .plus { color: #6be59f; font-weight: 700; }
+.wtx-row .minus { color: #ff8a8a; font-weight: 700; }
+.pay-wallet { background: #1b1b21; border-radius: 10px; padding: 12px 14px; margin-top: 8px; }
+.pw-row { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.pw-row svg { width: 18px; height: 18px; stroke: #7ee8c2; fill: none; stroke-width: 1.8; }
+.pw-row b { margin-left: auto; font-size: 15px; }
+.pw-missing { font-size: 13px; color: #ffb070; margin: 10px 0 8px; }
+.pw-after { font-size: 12px; color: var(--muted); margin-top: 6px; text-align: right; }
+.pay-wallet .promo-field { margin: 0; }

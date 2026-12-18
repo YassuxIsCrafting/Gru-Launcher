@@ -77,7 +77,7 @@ Other member perks live in the launcher:
 - 5 wrong passwords per account per 15 minutes (20 per IP address).
 - 5 wrong reset codes per 15 minutes, and 3 reset e-mails per hour.
 - 5 account sign-ups per IP address per hour.
-- 5 wrong promo codes per account per 15 minutes.
+- 5 wrong top-up codes per account per 15 minutes.
 
 ## Server (Cloudflare)
 
@@ -109,13 +109,17 @@ Invoke-RestMethod -Method Put -Uri "https://gru-launcher-api.yasser-mobiarchitec
 
 Raising `version` makes the launcher offer *Mettre à jour* to players who already installed the game. Other admin routes: `POST /api/admin/games`, `DELETE /api/admin/games/:id`, `POST /api/admin/news`, `DELETE /api/admin/news/:id`.
 
-### Payments: promo codes
+### Payments: wallet and top-up codes
 
-There is no card payment. Every paid purchase, a game or a subscription, asks the player for a promo code. Free games need none. Admins create codes in the launcher under *Administration → Codes promo*. A code can be:
+There is no card payment. Each player has a **wallet** in MAD (*Portefeuille* in the launcher). They top it up with codes, then pay for games and subscriptions from it. Free games cost nothing.
 
-- valid for everything, all games, all subscriptions, one game, or one subscription plan;
-- used once, a set number of times, or without limit;
-- given an expiry date and a note (who it was for);
-- disabled or deleted at any time. The list shows who used each code and for what.
+Admins create top-up codes in the launcher under *Administration → Codes de recharge*. A code:
 
-Routes: `GET/POST /api/admin/codes`, `PUT/DELETE /api/admin/codes/:id`. The checks live in `redeemCode()` in `server/src/index.ts`.
+- holds a fixed amount, written in the code itself (`GRU-20MAD-XXXX-XXXX` adds 20 MAD; `5V50` means 5,50 MAD), added to the wallet of the player who enters it;
+- can be used once, a set number of times, or without limit, but only once per player;
+- can have an expiry date and a note (who it was for);
+- can be disabled or deleted at any time. The list shows who used each code.
+
+When the balance is too low at checkout, the launcher asks for a code right in the payment window. The admin *Utilisateurs* tab shows each player's balance.
+
+Routes: `GET /api/wallet` (balance and history), `POST /api/wallet/redeem {code}`, `GET/POST /api/admin/codes {amount_mad, count, max_uses, expires_on, code, note}`, `PUT/DELETE /api/admin/codes/:id`. The checks live in `redeemCode()` and `payFromWallet()` in `server/src/index.ts`.

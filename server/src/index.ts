@@ -15,7 +15,8 @@
  *           GET/POST /api/admin/games, PUT/DELETE /api/admin/games/:id
  *           POST /api/admin/news, PUT/DELETE /api/admin/news/:id
  *           GET /api/admin/users, PUT /api/admin/users/:id { is_admin }
- *           GET/POST /api/admin/codes, PUT/DELETE /api/admin/codes/:id (promo codes)
+ *           GET/POST /api/admin/codes, PUT/DELETE /api/admin/codes/:id (wallet top-up codes)
+ *  Wallet:   GET /api/wallet, POST /api/wallet/redeem {code}; purchases and subscriptions are paid from it
  *           POST /api/admin/images (raw image body) -> served at GET /api/images/:id
  */
 
@@ -335,54 +336,74 @@ async function limited<T>(env: Env, rules: Rule[], fn: () => Promise<T>, countSu
   }
 }
 
-// ---------- promo codes ----------
-// There is no card payment: every paid purchase needs a promo code that an admin created.
-type PromoItem = { kind: 'game'; slug: string; label: string } | { kind: 'plan'; plan: string; label: string };
-const PROMO_SCOPES = ['all', 'games', 'plans', 'game', 'plan'] as const;
+// ---------- wallet ----------
+// There is no card payment. Players top up their wallet with codes an admin creates (each code
+// carries an amount), then games and subscriptions are paid from the wallet.
 const normCode = (c: unknown) => String(c ?? '').trim().toUpperCase();
+const cents = (mad: number) => Math.round(Number(mad) * 100);
+const mad = (c: number) => `${String(c / 100).replace('.', ',')} MAD`;
 
-function randomCode() {
+/** A random code that shows its value: GRU-20MAD-XXXX-XXXX ("5,50" MAD is written 5V50). */
+function randomCode(amountCents: number) {
   const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I
   const b = crypto.getRandomValues(new Uint8Array(8));
   const s = [...b].map((x) => abc[x % abc.length]).join('');
-  return `GRU-${s.slice(0, 4)}-${s.slice(4)}`;
+  const whole = Math.floor(amountCents / 100), rest = amountCents % 100;
+  const value = rest ? `${whole}V${String(rest).padStart(2, '0')}` : String(whole);
+  return `GRU-${value}MAD-${s.slice(0, 4)}-${s.slice(4)}`;
 }
 
-function scopeMatches(c: { scope: string; target: string | null }, item: PromoItem) {
-  switch (c.scope) {
-    case 'all': return true;
-    case 'games': return item.kind === 'game';
-    case 'plans': return item.kind === 'plan';
-    case 'game': return item.kind === 'game' && item.slug === c.target;
-    case 'plan': return item.kind === 'plan' && item.plan === c.target;
-    default: return false;
-  }
+async function walletBalance(env: Env, userId: number) {
+  return (await env.DB.prepare('SELECT wallet_cents FROM users WHERE id = ?').bind(userId).first<{ wallet_cents: number }>())?.wallet_cents ?? 0;
+}
+
+/** Adds a code's amount to the wallet. 5 wrong codes per account per 15 minutes. */
+async function redeemCode(env: Env, user: User, raw: unknown) {
+  return limited(env, [[`promo:${user.id}`, 5, 15]], async () => {
+    const code = normCode(raw);
+    if (!code) throw new HttpError(400, 'Entre un code');
+    const c = await env.DB.prepare(
+      `SELECT *, (expires_at IS NOT NULL AND expires_at <= datetime('now')) AS expired FROM promo_codes WHERE code = ?`,
+    ).bind(code).first<any>();
+    if (!c || c.disabled || !(c.amount_cents > 0)) throw new HttpError(400, 'Code invalide');
+    if (c.expired) throw new HttpError(400, 'Ce code a expiré');
+    if (await env.DB.prepare('SELECT 1 FROM promo_redemptions WHERE code_id = ? AND user_id = ?').bind(c.id, user.id).first()) {
+      throw new HttpError(400, 'Tu as déjà utilisé ce code');
+    }
+    const r = await env.DB.prepare('UPDATE promo_codes SET uses = uses + 1 WHERE id = ? AND (max_uses = 0 OR uses < max_uses)').bind(c.id).run();
+    if (!r.meta.changes) throw new HttpError(400, 'Ce code a déjà été utilisé');
+    const label = `Recharge ${mad(c.amount_cents)}`;
+    await env.DB.batch([
+      env.DB.prepare('UPDATE users SET wallet_cents = wallet_cents + ? WHERE id = ?').bind(c.amount_cents, user.id),
+      env.DB.prepare("INSERT INTO wallet_tx (user_id, amount_cents, kind, label) VALUES (?, ?, 'topup', ?)").bind(user.id, c.amount_cents, `${label} (code ${code})`),
+      env.DB.prepare('INSERT INTO promo_redemptions (code_id, code, user_id, item) VALUES (?, ?, ?, ?)').bind(c.id, code, user.id, label),
+    ]);
+    return c.amount_cents as number;
+  });
 }
 
 /**
- * Checks the code and uses it up. Returns the payment reference and the statement that records
- * who used it, to run with the purchase. Call it only once everything else about the purchase is valid.
+ * Takes the price from the wallet, then runs the statements that deliver the item.
+ * If delivering fails, the money goes back.
  */
-async function redeemCode(env: Env, user: User, raw: unknown, item: PromoItem) {
-  return limited(env, [[`promo:${user.id}`, 5, 15]], () => redeemCodeNow(env, user, raw, item));
-}
-
-async function redeemCodeNow(env: Env, user: User, raw: unknown, item: PromoItem) {
-  const code = normCode(raw);
-  if (!code) throw new HttpError(400, 'Un code promo est nécessaire pour cet achat');
-  const c = await env.DB.prepare(
-    `SELECT *, (expires_at IS NOT NULL AND expires_at <= datetime('now')) AS expired FROM promo_codes WHERE code = ?`,
-  ).bind(code).first<any>();
-  if (!c || c.disabled) throw new HttpError(400, 'Code promo invalide');
-  if (c.expired) throw new HttpError(400, 'Ce code promo a expiré');
-  if (!scopeMatches(c, item)) throw new HttpError(400, `Ce code promo n'est pas valable pour ${item.label}`);
-  const r = await env.DB.prepare('UPDATE promo_codes SET uses = uses + 1 WHERE id = ? AND (max_uses = 0 OR uses < max_uses)').bind(c.id).run();
-  if (!r.meta.changes) throw new HttpError(400, 'Ce code promo a déjà été utilisé');
-  return {
-    ref: 'promo_' + code,
-    record: env.DB.prepare('INSERT INTO promo_redemptions (code_id, code, user_id, item) VALUES (?, ?, ?, ?)')
-      .bind(c.id, code, user.id, item.label),
-  };
+async function payFromWallet(env: Env, user: User, priceCents: number, kind: string, label: string, deliver: D1PreparedStatement[]) {
+  if (priceCents > 0) {
+    const r = await env.DB.prepare('UPDATE users SET wallet_cents = wallet_cents - ? WHERE id = ? AND wallet_cents >= ?')
+      .bind(priceCents, user.id, priceCents).run();
+    if (!r.meta.changes) {
+      const have = await walletBalance(env, user.id);
+      throw new HttpError(402, `Solde insuffisant : il faut ${mad(priceCents)}, tu as ${mad(have)}. Recharge ton portefeuille avec un code.`);
+    }
+  }
+  try {
+    await env.DB.batch([
+      ...deliver,
+      ...(priceCents > 0 ? [env.DB.prepare('INSERT INTO wallet_tx (user_id, amount_cents, kind, label) VALUES (?, ?, ?, ?)').bind(user.id, -priceCents, kind, label)] : []),
+    ]);
+  } catch (e) {
+    if (priceCents > 0) await env.DB.prepare('UPDATE users SET wallet_cents = wallet_cents + ? WHERE id = ?').bind(priceCents, user.id).run();
+    throw e;
+  }
 }
 
 async function sendMail(env: Env, to: string, subject: string, text: string) {
@@ -513,10 +534,29 @@ route('GET', '/api/me', async (req, env) => {
   const u = await requireUser(req, env);
   const sub = await activeSubscription(env, u.id);
   const claims = sub?.plan === 'essentiel' ? (await claimedIds(env, u.id)).size : 0;
+  const wallet = (await walletBalance(env, u.id)) / 100;
   return json({
-    user: { ...u, is_admin: !!u.is_admin, ...cosmetics(u, sub?.plan) },
+    user: { ...u, is_admin: !!u.is_admin, ...cosmetics(u, sub?.plan), wallet_mad: wallet },
     subscription: sub ? { ...sub, cancelled: !!sub.cancelled, claims, claim_limit: sub.plan === 'essentiel' ? ESSENTIEL_CLAIMS : null } : null,
   });
+});
+
+route('GET', '/api/wallet', async (req, env) => {
+  const u = await requireUser(req, env);
+  const { results } = await env.DB.prepare(
+    'SELECT amount_cents, kind, label, created_at FROM wallet_tx WHERE user_id = ? ORDER BY id DESC LIMIT 100',
+  ).bind(u.id).all<any>();
+  return json({
+    balance_mad: (await walletBalance(env, u.id)) / 100,
+    transactions: results.map((t) => ({ amount_mad: t.amount_cents / 100, kind: t.kind, label: t.label, created_at: t.created_at })),
+  });
+});
+
+route('POST', '/api/wallet/redeem', async (req, env) => {
+  const u = await requireUser(req, env);
+  const b = await body<{ code?: string }>(req);
+  const added = await redeemCode(env, u, b.code);
+  return json({ ok: true, added_mad: added / 100, balance_mad: (await walletBalance(env, u.id)) / 100 });
 });
 
 route('PUT', '/api/me', async (req, env) => {
@@ -648,17 +688,15 @@ route('POST', '/api/games/:slug/purchase', async (req, env, p) => {
   const already = await env.DB.prepare('SELECT 1 FROM purchases WHERE user_id = ? AND game_id = ?').bind(u.id, g.id).first();
   if (already) throw new HttpError(409, 'Tu possèdes déjà ce jeu');
   if (g.diamond_only) throw new HttpError(403, 'Ce jeu est réservé aux membres Diamant');
-  // Free games need no code.
+  // Paid from the wallet. A code sent along (older launchers do) tops the wallet up first.
   const b = await body<{ code?: string }>(req).catch(() => ({} as { code?: string }));
-  const pay = g.price_mad > 0
-    ? await redeemCode(env, u, b.code, { kind: 'game', slug: g.slug, label: g.title })
-    : { ref: 'free', record: null };
-  await env.DB.batch([
-    env.DB.prepare('INSERT INTO purchases (user_id, game_id, price_mad, payment_ref) VALUES (?, ?, ?, ?)').bind(u.id, g.id, g.price_mad, pay.ref),
+  if (normCode(b.code)) await redeemCode(env, u, b.code);
+  const price = cents(g.price_mad);
+  await payFromWallet(env, u, price, 'game', g.title, [
+    env.DB.prepare('INSERT INTO purchases (user_id, game_id, price_mad, payment_ref) VALUES (?, ?, ?, ?)').bind(u.id, g.id, g.price_mad, price > 0 ? 'wallet' : 'free'),
     env.DB.prepare('DELETE FROM wishlist WHERE user_id = ? AND game_id = ?').bind(u.id, g.id),
-    ...(pay.record ? [pay.record] : []),
   ]);
-  return json({ ok: true, payment_ref: pay.ref }, 201);
+  return json({ ok: true, balance_mad: (await walletBalance(env, u.id)) / 100 }, 201);
 });
 
 route('GET', '/api/library', async (req, env, _p, url) => {
@@ -742,7 +780,7 @@ route('POST', '/api/subscription/subscribe', async (req, env) => {
   const cur = await activeSubscription(env, u.id);
   if (cur && cur.plan === plan && !cur.cancelled) throw new HttpError(409, `Tu as déjà l'${name}`);
   const price = PLAN_PRICES[plan][months];
-  const pay = await redeemCode(env, u, b.code, { kind: "plan", plan, label: `${name} (${months} mois)` });
+  if (normCode(b.code)) await redeemCode(env, u, b.code);
   // Same plan (re-activating a cancelled one): extend from the current end date.
   // Different plan: the new plan replaces the current one right away.
   const from = cur && cur.plan === plan ? cur.expires_at : null;
@@ -755,10 +793,9 @@ route('POST', '/api/subscription/subscribe', async (req, env) => {
   stmts.push(env.DB.prepare(
     `INSERT INTO subscriptions (user_id, plan, period_months, price_mad, payment_ref, expires_at)
      VALUES (?, ?, ?, ?, ?, datetime(COALESCE(?, 'now'), ?))`,
-  ).bind(u.id, plan, months, price, pay.ref, from, `+${months} months`));
-  stmts.push(pay.record);
-  await env.DB.batch(stmts);
-  return json({ ok: true, subscription: await activeSubscription(env, u.id) }, 201);
+  ).bind(u.id, plan, months, price, 'wallet', from, `+${months} months`));
+  await payFromWallet(env, u, cents(price), 'subscription', `${name} (${months} mois)`, stmts);
+  return json({ ok: true, subscription: await activeSubscription(env, u.id), balance_mad: (await walletBalance(env, u.id)) / 100 }, 201);
 });
 
 // Essentiel: pick up to ESSENTIEL_CLAIMS games to play for free while subscribed.
@@ -870,7 +907,7 @@ route('PUT', '/api/admin/news/:id', async (req, env, p) => {
 route('GET', '/api/admin/users', async (req, env) => {
   await requireAdmin(req, env);
   const { results } = await env.DB.prepare(
-    `SELECT u.id, u.email, u.display_name, u.is_admin, u.created_at,
+    `SELECT u.id, u.email, u.display_name, u.is_admin, u.created_at, u.wallet_cents / 100.0 AS wallet_mad,
             (SELECT COUNT(*) FROM purchases p WHERE p.user_id = u.id) AS purchases,
             (SELECT s.plan FROM subscriptions s WHERE s.user_id = u.id AND s.expires_at > datetime('now')
               ORDER BY s.expires_at DESC LIMIT 1) AS plan
@@ -905,24 +942,16 @@ route('GET', '/api/admin/codes', async (req, env) => {
                LEFT JOIN users u ON u.id = r.user_id WHERE r.code_id = c.id) AS used_by
        FROM promo_codes c ORDER BY c.id DESC`,
   ).all<any>();
-  return json({ codes: results.map((c) => ({ ...c, disabled: !!c.disabled, expired: !!c.expired, used_by: c.used_by ? String(c.used_by).split('\n') : [] })) });
+  return json({ codes: results.map((c) => ({ ...c, amount_mad: c.amount_cents / 100, disabled: !!c.disabled, expired: !!c.expired, used_by: c.used_by ? String(c.used_by).split('\n') : [] })) });
 });
 
 route('POST', '/api/admin/codes', async (req, env) => {
   await requireAdmin(req, env);
-  const b = await body<{ count?: number; code?: string; scope?: string; target?: string; max_uses?: number; expires_on?: string; note?: string }>(req);
+  const b = await body<{ count?: number; code?: string; amount_mad?: number; max_uses?: number; expires_on?: string; note?: string }>(req);
   const count = Math.floor(Number(b.count ?? 1));
   if (!(count >= 1 && count <= 100)) throw new HttpError(400, 'Nombre de codes : entre 1 et 100');
-  const scope = b.scope ?? 'all';
-  if (!(PROMO_SCOPES as readonly string[]).includes(scope)) throw new HttpError(400, 'Portée invalide');
-  let target: string | null = null;
-  if (scope === 'game') {
-    target = String(b.target ?? '');
-    if (!(await env.DB.prepare('SELECT 1 FROM games WHERE slug = ?').bind(target).first())) throw new HttpError(400, 'Jeu introuvable');
-  } else if (scope === 'plan') {
-    if (!isPlan(b.target)) throw new HttpError(400, 'Abonnement inconnu');
-    target = b.target;
-  }
+  const amount = cents(Number(b.amount_mad));
+  if (!(amount >= 1 && amount <= 1_000_000)) throw new HttpError(400, 'Montant : entre 0,01 et 10 000 MAD');
   const maxUses = Math.floor(Number(b.max_uses ?? 1));
   if (!(maxUses >= 0)) throw new HttpError(400, "Nombre d'utilisations invalide");
   let expires: string | null = null;
@@ -938,11 +967,11 @@ route('POST', '/api/admin/codes', async (req, env) => {
     if (await env.DB.prepare('SELECT 1 FROM promo_codes WHERE code = ?').bind(c).first()) throw new HttpError(409, 'Ce code existe déjà');
     codes = [c];
   } else {
-    codes = Array.from({ length: count }, randomCode);
+    codes = Array.from({ length: count }, () => randomCode(amount));
   }
   await env.DB.batch(codes.map((c) => env.DB.prepare(
-    'INSERT INTO promo_codes (code, scope, target, max_uses, expires_at, note) VALUES (?, ?, ?, ?, ?, ?)',
-  ).bind(c, scope, target, maxUses, expires, String(b.note ?? '').slice(0, 200))));
+    'INSERT INTO promo_codes (code, amount_cents, max_uses, expires_at, note) VALUES (?, ?, ?, ?, ?)',
+  ).bind(c, amount, maxUses, expires, String(b.note ?? '').slice(0, 200))));
   return json({ codes }, 201);
 });
 

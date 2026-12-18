@@ -6,6 +6,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const attr = esc;
+const money = (n) => `${Number(n || 0).toLocaleString('fr-FR', { maximumFractionDigits: 2 })} MAD`;
 const price = (n) => (Number(n) === 0 ? 'Gratuit' : `${Number(n).toLocaleString('fr-FR', { maximumFractionDigits: 2 })} MAD`);
 const bytes = (n) => {
   if (!n) return '—';
@@ -45,6 +46,7 @@ const ICON = {
   lib: '<svg viewBox="0 0 24 24"><path d="M4 4h4v16H4zM10 4h4v16h-4zM16 5l4 1-3 15-4-1z"/></svg>',
   check: '<svg viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg>',
   ban: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg>',
+  wallet: '<svg viewBox="0 0 24 24"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5H18v3"/><path d="M4 7.5V17a2 2 0 0 0 2 2h13a1 1 0 0 0 1-1v-9a1 1 0 0 0-1-1H6.5A2.5 2.5 0 0 1 4 7.5z"/><circle cx="16" cy="13.5" r="1.2"/></svg>',
   shield: '<svg viewBox="0 0 24 24"><path d="M12 2.5l8 3v6c0 5-3.4 8.7-8 10-4.6-1.3-8-5-8-10v-6l8-3z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>',
   logout: '<svg viewBox="0 0 24 24"><path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h11"/></svg>',
 };
@@ -470,6 +472,7 @@ const ROUTES = {
   library: { nav: 'library', render: viewLibrary },
   wishlist: { nav: 'wishlist', render: viewWishlist },
   downloads: { nav: 'downloads', render: viewDownloads },
+  wallet: { nav: 'wallet', render: viewWallet },
   diamant: { nav: 'diamant', render: viewDiamant },
   settings: { nav: 'settings', render: viewSettings },
   admin: { nav: 'admin', render: viewAdmin },
@@ -524,6 +527,7 @@ function renderSidebar() {
     ${item('library', 'library', 'Bibliothèque', 'library')}
     ${item('wishlist', 'heart', 'Liste de souhaits', 'wishlist')}
     ${item('downloads', 'download', 'Téléchargements', 'downloads', nDl ? `<span class="sb-badge">${nDl}</span>` : '')}
+    ${item('wallet', 'wallet', 'Portefeuille', 'wallet', `<span class="sb-bal">${money(u.wallet_mad)}</span>`)}
     <div class="sb-spacer"></div>
     ${updateHtml()}
     ${S.sub
@@ -662,53 +666,117 @@ async function installGame(g) {
   }
 }
 
-/** Promo code input shown in every paid checkout. Codes are handed out by the Gru team. */
-const promoField = () => `<div class="field promo-field"><label for="promo">Code promo</label>
-  <input class="input" id="promo" placeholder="GRU-XXXX-XXXX" autocomplete="off" spellcheck="false"/>
-  <small>Chaque achat nécessite un code promo. Demande-le à l'équipe Gru.</small></div>`;
-/** Reads the code; returns null (and flags the field) when it is empty. */
-function readPromo(m) {
-  const el = $('#promo', m);
-  const code = el.value.trim().toUpperCase();
-  if (!code) { el.classList.add('error'); el.focus(); toast('Entre ton code promo', 'error'); return null; }
-  return code;
+// ---------- wallet ----------
+const setBalance = (b) => { if (S.user && b !== undefined) { S.user.wallet_mad = b; renderSidebar(); } };
+
+/** Tops the wallet up with a code. Returns the amount added. */
+async function redeemTopUp(code) {
+  const r = await api('/wallet/redeem', { method: 'POST', body: { code } });
+  setBalance(r.balance_mad);
+  toast(`+${money(r.added_mad)} ajoutés à ton portefeuille`, 'ok');
+  return r.added_mad;
 }
-function wirePromo(m, submit) {
-  const el = $('#promo', m);
-  el.addEventListener('input', () => el.classList.remove('error'));
-  el.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
-  setTimeout(() => el.focus(), 50);
+
+/**
+ * Payment window for a game or a subscription, paid from the wallet. When the balance is too low,
+ * it shows a code field to top up right there.
+ * opts: { title, itemHtml, total, note, okLabel, okClass, okStyle, pay: async () => {} }
+ */
+function payModal(opts) {
+  const free = Number(opts.total) === 0;
+  modal(`<h2>${esc(opts.title)}</h2>
+    ${opts.itemHtml}${opts.note || ''}
+    <div class="checkout-total"><span>Total</span><span>${price(opts.total)}</span></div>
+    ${free ? '' : `<div class="pay-wallet" id="pw"></div>`}
+    <div class="modal-actions"><button class="btn ghost" id="c">Annuler</button>
+      <button class="btn ${opts.okClass || 'primary'}" id="ok" style="${opts.okStyle || ''}"></button></div>`,
+  (m, close) => {
+    const okLabel = () => (free || S.user.wallet_mad >= opts.total ? opts.okLabel : 'Recharger');
+    const draw = () => {
+      $('#ok', m).textContent = okLabel();
+      if (free) return;
+      const bal = S.user.wallet_mad, missing = Math.max(0, opts.total - bal);
+      $('#pw', m).innerHTML = `<div class="pw-row">${ICON.wallet}<span>Ton portefeuille</span><b>${money(bal)}</b></div>
+        ${missing > 0 ? `<div class="pw-missing">Il te manque <b>${money(missing)}</b>. Entre un code de recharge :</div>
+          <div class="field promo-field"><input class="input" id="promo" placeholder="GRU-20MAD-XXXX-XXXX" autocomplete="off" spellcheck="false"/>
+          <small>Les codes de recharge sont donnés par l'équipe Gru.</small></div>`
+        : `<div class="pw-after">Après l'achat : ${money(bal - opts.total)}</div>`}`;
+      const el = $('#promo', m);
+      if (el) {
+        el.addEventListener('input', () => el.classList.remove('error'));
+        el.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+        setTimeout(() => el.focus(), 50);
+      }
+    };
+    const submit = async () => {
+      const b = $('#ok', m);
+      if (b.disabled) return;
+      if (!free && S.user.wallet_mad < opts.total) {
+        const el = $('#promo', m), code = el.value.trim().toUpperCase();
+        if (!code) { el.classList.add('error'); el.focus(); return toast('Entre un code de recharge', 'error'); }
+        setBusy(b, true);
+        try { await redeemTopUp(code); } catch (err) { toast(err.message, 'error'); }
+        setBusy(b, false, okLabel()); draw();
+        return;
+      }
+      setBusy(b, true);
+      try { const r = await opts.pay(); setBalance(r?.balance_mad); close(); }
+      catch (err) { toast(err.message, 'error'); setBusy(b, false, okLabel()); }
+    };
+    $('#c', m).onclick = close;
+    $('#ok', m).onclick = submit;
+    draw();
+  });
 }
 
 function checkout(g) {
-  const free = Number(g.price_mad) === 0;
-  modal(`
-    <h2>Paiement</h2>
-    <div class="checkout-item"><img src="${attr(g.cover_url)}" alt=""/><div><div style="font-weight:700;font-size:16px">${esc(g.title)}</div>
-      <div class="muted" style="margin-top:4px">${esc(g.developer || '')}</div></div></div>
-    <div class="checkout-total"><span>Total</span><span>${price(g.price_mad)}</span></div>
-    ${free ? '' : promoField()}
-    <div class="modal-actions"><button class="btn ghost" id="c">Annuler</button><button class="btn primary" id="ok">Confirmer l'achat</button></div>`,
-  (m, close) => {
-    $('#c', m).onclick = close;
-    const submit = async () => {
-      const code = free ? '' : readPromo(m);
-      if (code === null) return;
-      const b = $('#ok', m); setBusy(b, true);
-      try {
-        await api(`/games/${encodeURIComponent(g.slug)}/purchase`, { method: 'POST', body: { code } });
-        g.owned = true; g.wishlisted = false;
-        const s = S.games.find((x) => x.slug === g.slug); if (s) s.owned = true;
-        close();
-        toast(`${g.title} a été ajouté à ta bibliothèque !`, 'ok');
-        updateActions(g.slug);
-        if (S.route.name === 'game') rerender();
-      } catch (err) { toast(err.message, 'error'); setBusy(b, false, "Confirmer l'achat"); }
-    };
-    $('#ok', m).onclick = submit;
-    if (!free) wirePromo(m, submit);
+  payModal({
+    title: 'Paiement',
+    itemHtml: `<div class="checkout-item"><img src="${attr(g.cover_url)}" alt=""/><div><div style="font-weight:700;font-size:16px">${esc(g.title)}</div>
+      <div class="muted" style="margin-top:4px">${esc(g.developer || '')}</div></div></div>`,
+    total: Number(g.price_mad),
+    okLabel: Number(g.price_mad) === 0 ? 'Ajouter à ma bibliothèque' : "Payer avec mon portefeuille",
+    pay: async () => {
+      const r = await api(`/games/${encodeURIComponent(g.slug)}/purchase`, { method: 'POST' });
+      g.owned = true; g.wishlisted = false;
+      const s = S.games.find((x) => x.slug === g.slug); if (s) s.owned = true;
+      toast(`${g.title} a été ajouté à ta bibliothèque !`, 'ok');
+      updateActions(g.slug);
+      if (S.route.name === 'game') rerender();
+      return r;
+    },
   });
 }
+
+async function viewWallet() {
+  const w = await api('/wallet');
+  setBalance(w.balance_mad);
+  const KIND = { topup: 'Recharge', game: 'Jeu', subscription: 'Abonnement', refund: 'Remboursement' };
+  return `<div class="settings"><h1 class="page-title">Portefeuille</h1>
+    <div class="wallet-card"><div><div class="wl">Solde disponible</div><div class="wb">${money(w.balance_mad)}</div>
+      <div class="wl" style="margin-top:6px">Sert à acheter des jeux et des abonnements.</div></div>${ICON.wallet}</div>
+    <div class="set-card"><h3>Recharger avec un code</h3>
+      <div class="set-row"><div class="field"><input class="input" id="wcode" placeholder="GRU-20MAD-XXXX-XXXX" autocomplete="off" spellcheck="false" style="font-family:Consolas,monospace;letter-spacing:.06em"/></div>
+        <button class="btn primary" id="wredeem">Recharger</button></div>
+      <p class="muted" style="margin:0;font-size:12px">Les codes de recharge sont donnés par l'équipe Gru. Chaque code ajoute son montant à ton solde.</p></div>
+    <div class="set-card"><h3>Historique</h3>
+      ${w.transactions.length ? `<div class="wtx">${w.transactions.map((t) => `<div class="wtx-row">
+        <div><b>${esc(t.label || KIND[t.kind] || t.kind)}</b><div class="muted">${KIND[t.kind] || ''} · ${fmtDate(t.created_at)}</div></div>
+        <span class="${t.amount_mad > 0 ? 'plus' : 'minus'}">${t.amount_mad > 0 ? '+' : '−'}${money(Math.abs(t.amount_mad))}</span></div>`).join('')}</div>`
+      : '<p class="muted" style="margin:0">Aucune opération pour le moment.</p>'}</div></div>`;
+}
+ROUTES.wallet.mount = (view) => {
+  const el = $('#wcode', view), b = $('#wredeem', view);
+  const go = async () => {
+    const code = el.value.trim().toUpperCase();
+    if (!code) { el.focus(); return toast('Entre un code de recharge', 'error'); }
+    setBusy(b, true);
+    try { await redeemTopUp(code); rerender(); } catch (err) { toast(err.message, 'error'); setBusy(b, false, 'Recharger'); }
+  };
+  b.onclick = go;
+  el.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  el.focus();
+};
 
 async function toggleWish(slug, el) {
   try {
@@ -1086,28 +1154,21 @@ ROUTES.diamant.mount = (view) => {
     if (!per) return;
     const switching = S.sub && subPlan() !== p.plan;
     const len = per.months === 1 ? '1 mois' : `${per.months} mois`;
-    modal(`
-    <h2>${esc(p.name)}</h2>
-    <div class="checkout-item" style="--plan:${attr(p.color)}"><div class="plan-gem">${ICON.diamond}</div>
-      <div><b>${esc(p.short)} — ${len}</b><div class="muted" style="margin-top:4px">${per.saving_pct > 0 ? `−${per.saving_pct} % par rapport au paiement mensuel` : 'Sans engagement'}</div></div></div>
-    ${switching ? `<p class="muted" style="margin:14px 0 0">${esc(p.short)} remplace ton abonnement ${subName()} dès maintenant, pour ${len}.</p>` : ''}
-    <div class="checkout-total"><span>Total</span><span>${price(per.price_mad)}</span></div>
-    ${promoField()}
-    <div class="modal-actions"><button class="btn ghost" id="c">Annuler</button><button class="btn plan-cta go ${p.plan === 'diamant' ? 'fg-light' : ''}" id="ok" style="--plan:${attr(p.color)}">S'abonner</button></div>`,
-    (m, close) => {
-      $('#c', m).onclick = close;
-      const submit = async () => {
-        const code = readPromo(m);
-        if (code === null) return;
-        setBusy($('#ok', m), true);
-        try {
-          await api('/subscription/subscribe', { method: 'POST', body: { plan: p.plan, months: per.months, code } });
-          S.planPick = null;
-          close(); toast(`Bienvenue dans le club ${p.short} ◆`, 'ok'); rerender();
-        } catch (err) { toast(err.message, 'error'); setBusy($('#ok', m), false, "S'abonner"); }
-      };
-      $('#ok', m).onclick = submit;
-      wirePromo(m, submit);
+    payModal({
+      title: p.name,
+      itemHtml: `<div class="checkout-item" style="--plan:${attr(p.color)}"><div class="plan-gem">${ICON.diamond}</div>
+        <div><b>${esc(p.short)} — ${len}</b><div class="muted" style="margin-top:4px">${per.saving_pct > 0 ? `−${per.saving_pct} % par rapport au paiement mensuel` : 'Sans engagement'}</div></div></div>`,
+      note: switching ? `<p class="muted" style="margin:14px 0 0">${esc(p.short)} remplace ton abonnement ${subName()} dès maintenant, pour ${len}.</p>` : '',
+      total: per.price_mad,
+      okLabel: "S'abonner",
+      okClass: `plan-cta go ${p.plan === 'diamant' ? 'fg-light' : ''}`,
+      okStyle: `--plan:${p.color}`,
+      pay: async () => {
+        const r = await api('/subscription/subscribe', { method: 'POST', body: { plan: p.plan, months: per.months } });
+        S.planPick = null;
+        toast(`Bienvenue dans le club ${p.short} ◆`, 'ok'); rerender();
+        return r;
+      },
     });
   }));
   const cancel = $('[data-cancel]', view);
@@ -1124,7 +1185,7 @@ ROUTES.diamant.mount = (view) => {
 };
 
 // ================= ADMIN =================
-const ADMIN_TABS = { games: 'Jeux', news: 'Actus', codes: 'Codes promo', users: 'Utilisateurs' };
+const ADMIN_TABS = { games: 'Jeux', news: 'Actus', codes: 'Codes de recharge', users: 'Utilisateurs' };
 const GAME_FORM = [
   ['Général', [
     { k: 'title', label: 'Titre', req: true },
@@ -1304,14 +1365,7 @@ function editNews(n, games) {
   });
 }
 
-// ---------- admin: promo codes ----------
-const SCOPE_LABEL = { all: 'Tout (jeux et abonnements)', games: 'Tous les jeux', plans: 'Tous les abonnements', game: 'Un jeu précis', plan: 'Un abonnement précis' };
-
-function codeTarget(c) {
-  if (c.scope === 'game') return (S.adminGames || []).find((g) => g.slug === c.target)?.title || c.target;
-  if (c.scope === 'plan') return `Abonnement ${PLAN_NAME[c.target] || c.target}`;
-  return SCOPE_LABEL[c.scope] || c.scope;
-}
+// ---------- admin: top-up codes ----------
 
 async function copyText(text, msg = 'Copié') {
   try { await navigator.clipboard.writeText(text); toast(msg, 'ok'); }
@@ -1319,20 +1373,21 @@ async function copyText(text, msg = 'Copié') {
 }
 
 async function adminCodesHtml() {
-  const [{ codes }, { games }] = await Promise.all([api('/admin/codes'), api('/admin/games')]);
-  S.adminCodes = codes; S.adminGames = games;
+  const { codes } = await api('/admin/codes');
+  S.adminCodes = codes;
   const status = (c) => c.disabled ? '<span class="pill">Désactivé</span>'
+    : !(c.amount_mad > 0) ? '<span class="pill" title="Créé avant le portefeuille : il n\'a pas de montant">Ancien code</span>'
     : c.expired ? '<span class="pill">Expiré</span>'
     : c.max_uses && c.uses >= c.max_uses ? '<span class="pill">Épuisé</span>'
     : '<span class="pill owned">Actif</span>';
-  return `<div class="toolbar"><span class="muted">${codes.length} code${codes.length > 1 ? 's' : ''} · chaque achat payant demande un code</span>
+  return `<div class="toolbar"><span class="muted">${codes.length} code${codes.length > 1 ? 's' : ''} · chaque code ajoute son montant au portefeuille du joueur</span>
       <button class="btn primary" data-new-codes>+ Créer des codes</button></div>
-    ${codes.length ? `<table class="adm-table"><thead><tr><th>Code</th><th>Valable pour</th><th>Utilisations</th><th>Expire</th><th>Statut</th><th></th></tr></thead><tbody>
+    ${codes.length ? `<table class="adm-table"><thead><tr><th>Code</th><th>Montant</th><th>Utilisations</th><th>Expire</th><th>Statut</th><th></th></tr></thead><tbody>
     ${codes.map((c) => `<tr>
       <td><button class="code-chip" data-copy="${attr(c.code)}" title="Copier">${esc(c.code)}</button>
         ${c.note ? `<div class="muted">${esc(c.note)}</div>` : ''}
         ${c.used_by.length ? `<div class="muted" title="${attr(c.used_by.join('\n'))}">Utilisé par ${esc(c.used_by[0])}${c.used_by.length > 1 ? ` +${c.used_by.length - 1}` : ''}</div>` : ''}</td>
-      <td>${esc(codeTarget(c))}</td>
+      <td><b>${c.amount_mad > 0 ? money(c.amount_mad) : '—'}</b></td>
       <td>${c.uses} / ${c.max_uses || '∞'}</td>
       <td>${c.expires_at ? fmtDate(c.expires_at) : '<span class="muted">—</span>'}</td>
       <td>${status(c)}</td>
@@ -1340,41 +1395,27 @@ async function adminCodesHtml() {
         <button class="btn ghost sm" data-toggle-code="${c.id}" data-to="${c.disabled ? 0 : 1}">${c.disabled ? 'Activer' : 'Désactiver'}</button>
         <button class="btn danger sm" data-del-code="${c.id}">Supprimer</button></td>
     </tr>`).join('')}</tbody></table>`
-    : '<div class="empty"><h3>Aucun code promo</h3>Crée des codes, puis donne-les aux joueurs pour qu’ils puissent acheter.</div>'}`;
+    : '<div class="empty"><h3>Aucun code</h3>Crée des codes de recharge, puis donne-les aux joueurs : ils remplissent leur portefeuille avec.</div>'}`;
 }
 
 function newCodes() {
-  const games = S.adminGames || [];
-  modal(`<div class="adm-form"><h2>Créer des codes promo</h2>
+  modal(`<div class="adm-form"><h2>Créer des codes de recharge</h2>
     <div class="adm-grid">
       <div class="field"><label for="cc-count">Nombre de codes</label><input class="input" id="cc-count" type="number" min="1" max="100" value="1"/></div>
       <div class="field"><label for="cc-uses">Utilisations par code</label><input class="input" id="cc-uses" type="number" min="0" value="1"/><small>0 = illimité</small></div>
-      <div class="field"><label for="cc-scope">Valable pour</label><select class="input" id="cc-scope">
-        ${Object.entries(SCOPE_LABEL).map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select></div>
-      <div class="field" id="cc-target-wrap" hidden><label for="cc-target" id="cc-target-label">Jeu</label><select class="input" id="cc-target"></select></div>
+      <div class="field"><label for="cc-amount">Montant (MAD) *</label><input class="input" id="cc-amount" type="number" min="0.01" step="0.01" value="10"/><small>Ajouté au portefeuille du joueur</small></div>
       <div class="field"><label for="cc-exp">Expire le (optionnel)</label><input class="input" id="cc-exp" type="date"/></div>
       <div class="field"><label for="cc-code">Code personnalisé (optionnel)</label><input class="input" id="cc-code" placeholder="ex. NOEL2026" autocomplete="off"/><small>Laisse vide pour un code aléatoire</small></div>
       <div class="field wide"><label for="cc-note">Note (optionnel)</label><input class="input" id="cc-note" placeholder="ex. pour Karim, gagnant du tournoi" maxlength="200"/></div>
     </div>
     <div class="modal-actions adm-actions"><button class="btn ghost" id="c">Annuler</button><button class="btn primary" id="ok">Créer</button></div></div>`,
   (m, close) => {
-    const scope = $('#cc-scope', m), wrap = $('#cc-target-wrap', m), target = $('#cc-target', m);
-    scope.onchange = () => {
-      const k = scope.value;
-      wrap.hidden = k !== 'game' && k !== 'plan';
-      $('#cc-target-label', m).textContent = k === 'game' ? 'Jeu' : 'Abonnement';
-      target.innerHTML = k === 'game'
-        ? games.map((g) => `<option value="${attr(g.slug)}">${esc(g.title)}</option>`).join('')
-        : Object.entries(PLAN_NAME).map(([id, n]) => `<option value="${id}">${esc(n)}</option>`).join('');
-    };
     $('#c', m).onclick = close;
     $('#ok', m).onclick = async () => {
-      const k = scope.value;
       const data = {
         count: Number($('#cc-count', m).value || 1),
         max_uses: Number($('#cc-uses', m).value || 0),
-        scope: k,
-        target: k === 'game' || k === 'plan' ? target.value : undefined,
+        amount_mad: Number($('#cc-amount', m).value || 0),
         expires_on: $('#cc-exp', m).value || undefined,
         code: $('#cc-code', m).value.trim() || undefined,
         note: $('#cc-note', m).value.trim(),
@@ -1390,7 +1431,7 @@ function newCodes() {
 
 function showNewCodes(codes) {
   modal(`<h2>${codes.length > 1 ? `${codes.length} codes créés` : 'Code créé'}</h2>
-    <p class="muted" style="margin-top:0">Donne ${codes.length > 1 ? 'ces codes' : 'ce code'} aux joueurs. Tu les retrouves à tout moment dans l'onglet Codes promo.</p>
+    <p class="muted" style="margin-top:0">Donne ${codes.length > 1 ? 'ces codes' : 'ce code'} aux joueurs. Tu les retrouves à tout moment dans l'onglet Codes de recharge.</p>
     <div class="code-list">${codes.map((c) => `<button class="code-chip" data-copy="${attr(c)}" title="Copier">${esc(c)}</button>`).join('')}</div>
     <div class="modal-actions" style="margin-top:20px"><button class="btn ghost" id="all">Tout copier</button><button class="btn primary" id="c">OK</button></div>`,
   (m, close) => {
@@ -1449,11 +1490,12 @@ async function viewAdmin({ tab = 'games' } = {}) {
   } else {
     const { users } = await api('/admin/users');
     body = `<div class="toolbar"><span class="muted">${users.length} compte${users.length > 1 ? 's' : ''}</span></div>
-      <table class="adm-table"><thead><tr><th>Compte</th><th>Inscrit le</th><th>Abonnement</th><th>Achats</th><th>Admin</th></tr></thead><tbody>
+      <table class="adm-table"><thead><tr><th>Compte</th><th>Inscrit le</th><th>Abonnement</th><th>Solde</th><th>Achats</th><th>Admin</th></tr></thead><tbody>
       ${users.map((u) => `<tr>
         <td><b>${esc(u.display_name)}</b><div class="muted">${esc(u.email)}</div></td>
         <td>${fmtDate(u.created_at)}</td>
         <td>${u.plan ? `<span class="pill ${attr(u.plan)}">◆ ${esc(PLAN_NAME[u.plan] || u.plan)}</span>` : '<span class="muted">—</span>'}</td>
+        <td>${money(u.wallet_mad)}</td>
         <td>${u.purchases}</td>
         <td>${u.id === S.user.id ? '<span class="pill owned">Toi</span>'
           : `<button class="btn ${u.is_admin ? 'danger' : 'ghost'} sm" data-admin-user="${u.id}" data-to="${u.is_admin ? 0 : 1}">${u.is_admin ? 'Retirer admin' : 'Rendre admin'}</button>`}</td>
