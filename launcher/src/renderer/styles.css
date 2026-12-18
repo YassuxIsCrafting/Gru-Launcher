@@ -401,3 +401,45 @@ button.adm-row:hover { background: #24242a; }
 .code-chip { font-family: Consolas, monospace; font-size: 14px; font-weight: 700; letter-spacing: .06em; background: #2a2a31; border: 1px dashed #4a4a53; border-radius: 7px; padding: 5px 10px; color: #fff; }
 .code-chip:hover { border-color: var(--accent); background: #303038; }
 .code-list { display: flex; flex-wrap: wrap; gap: 8px; max-height: 300px; overflow-y: auto; }
+
+/* ---------- launcher update ---------- */
+.sb-update { position: relative; overflow: hidden; display: flex; align-items: center; gap: 12px; width: 100%; margin: 0 0 10px; padding: 12px; border-radius: 12px; text-align: left; background: rgba(51,184,250,.12); border: 1px solid rgba(51,184,250,.4); color: #fff; }
+button.sb-update:hover { background: rgba(51,184,250,.2); }
+.sb-update svg { width: 20px; height: 20px; flex-shrink: 0; fill: none; stroke: var(--accent); stroke-width: 2; }
+.sb-update b { display: block; font-size: 13px; }
+.sb-update span { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
+.sb-update.dl { background: #1b1b21; border-color: #2a2a31; }
+.sb-update .bar { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--accent); transition: width .3s; }
+
+/* ---------- admin image fields ---------- */
+.img-field { display: flex; gap: 14px; align-items: stretch; }
+.img-prev { width: 150px; height: 96px; flex-shrink: 0; border-radius: 9px; background: #222228 repeating-conic-gradient(#26262c 0 25%, #222228 0 50%) 0 0 / 16px 16px; border: 1px solid #3a3a43; display: grid; place-items: center; overflow: hidden; }
+.img-prev img { width: 100%; height: 100%; object-fit: contain; }
+.img-prev span { font-size: 11px; color: var(--faint); }
+.img-side { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+
+/* ---------- profile (avatars, backgrounds) ---------- */
+.avatar.emoji { font-size: 18px; }
+.avatar.lg { width: 64px; height: 64px; font-size: 26px; }
+.avatar.lg.emoji { font-size: 34px; }
+@keyframes bannerShift { 0% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } 100% { background-position: 0% 50%; } }
+.anim { animation: bannerShift 9s ease-in-out infinite; }
+.sb-user.has-banner { box-shadow: inset 0 0 0 999px rgba(0,0,0,.28); }
+.sb-user.has-banner .e { color: rgba(255,255,255,.7); }
+.profile-card { display: flex; align-items: center; gap: 16px; padding: 22px 20px; border-radius: 12px; background: #1b1b21; min-height: 108px; }
+.profile-card .pn { font-size: 18px; font-weight: 700; margin-bottom: 6px; text-shadow: 0 1px 6px rgba(0,0,0,.5); }
+.pc-free { font-size: 12px; color: rgba(255,255,255,.6); }
+.pf-edit { width: min(640px, 82vw); }
+.pf-edit h3 { font-size: 13px; color: var(--muted); margin: 20px 0 10px; text-transform: uppercase; letter-spacing: .06em; }
+.pf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(54px, 1fr)); gap: 10px; }
+.pf-grid.wide { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); }
+.pf-opt { position: relative; height: 54px; border-radius: 50%; display: grid; place-items: center; font-size: 26px; color: #fff; font-weight: 700; background: linear-gradient(135deg, #33b8fa, #7b3cff); border: 2px solid transparent; cursor: pointer; transition: transform .15s; }
+.pf-opt.avatar-opt { font-size: 20px; }
+.pf-opt.banner { border-radius: 10px; height: 60px; }
+.pf-opt:hover { transform: scale(1.06); }
+.pf-opt.on { border-color: #fff; box-shadow: 0 0 0 3px rgba(255,255,255,.18); }
+.pf-opt.locked { filter: grayscale(.65) brightness(.6); cursor: not-allowed; }
+.pf-opt.locked:hover { transform: none; }
+.pf-tag { position: absolute; right: -2px; bottom: -2px; font-size: 11px; background: #0f0f13; color: #8fb7ff; border-radius: 10px; padding: 1px 5px; line-height: 1.4; }
+.pf-note { font-size: 12px; color: var(--muted); margin: 18px 0 0; }
+.pf-note a { color: #8fb7ff; }

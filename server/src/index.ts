@@ -5,7 +5,8 @@
  *                (/api/subscription/plan = Diamant only, kept for older launchers)
  * Auth:     POST /api/auth/check-email, /api/auth/register, /api/auth/login, /api/auth/logout,
  *                /api/auth/forgot, /api/auth/reset
- * User:     GET  /api/me, /api/library, /api/wishlist
+ * User:     GET  /api/me, /api/library, /api/wishlist, /api/profile/cosmetics
+ *           POST /api/games/:slug/session -> token for the game; the game calls GET /api/game/me with it
  *           POST /api/games/:slug/purchase { code }, /api/games/:slug/wishlist (toggle)
  *           GET  /api/games/:slug/download
  *           POST /api/subscription/subscribe { plan: essentiel|gold|diamant, months: 1|3|12, code }, /api/subscription/cancel
@@ -15,6 +16,7 @@
  *           POST /api/admin/news, PUT/DELETE /api/admin/news/:id
  *           GET /api/admin/users, PUT /api/admin/users/:id { is_admin }
  *           GET/POST /api/admin/codes, PUT/DELETE /api/admin/codes/:id (promo codes)
+ *           POST /api/admin/images (raw image body) -> served at GET /api/images/:id
  */
 
 export interface Env {
@@ -25,7 +27,7 @@ export interface Env {
   MAIL_FROM?: string;
 }
 
-type User = { id: number; email: string; display_name: string; is_admin: number; created_at: string };
+type User = { id: number; email: string; display_name: string; is_admin: number; created_at: string; avatar?: string; banner?: string };
 
 const SESSION_DAYS = 30;
 const PBKDF2_ITER = 100_000;
@@ -148,7 +150,7 @@ async function getUser(req: Request, env: Env): Promise<User | null> {
   const token = bearer(req);
   if (!token || token.length !== 64) return null;
   return env.DB.prepare(
-    `SELECT u.id, u.email, u.display_name, u.is_admin, u.created_at
+    `SELECT u.id, u.email, u.display_name, u.is_admin, u.created_at, u.avatar, u.banner
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires_at > datetime('now')`,
   ).bind(await sha256(token)).first<User>();
@@ -194,7 +196,6 @@ const PLAN_FEATURES: { key: string; label: string; plans: Partial<Record<PlanId,
   { key: 'member_offers', label: 'Offres membres', plans: { diamant: true, gold: true, essentiel: true } },
   { key: 'early_access', label: 'Accès anticipé aux nouveaux jeux', plans: { diamant: true } },
   { key: 'online_multiplayer', label: 'Multijoueur en ligne', plans: { diamant: true, gold: true, essentiel: true } },
-  { key: 'browser_play', label: 'Jeu dans le navigateur', plans: { diamant: true } },
 ];
 
 const COLORS: Record<PlanId, { color: string; header_bg: string; header_fg: string }> = {
@@ -237,6 +238,48 @@ function planCovers(plan: string | null | undefined, g: Record<string, any>, cla
   return plan === 'essentiel' && claimed;
 }
 
+// ---------- member perks ----------
+/** Profile avatars and backgrounds. diamant: true = only for Diamant members ("avatars exclusifs"). */
+const AVATARS = [
+  { id: 'gamepad', emoji: '🎮', bg: 'linear-gradient(135deg,#2b5876,#4e4376)' },
+  { id: 'rocket', emoji: '🚀', bg: 'linear-gradient(135deg,#1d2b64,#3a6073)' },
+  { id: 'cat', emoji: '🐱', bg: 'linear-gradient(135deg,#ee9ca7,#c96b84)' },
+  { id: 'fox', emoji: '🦊', bg: 'linear-gradient(135deg,#f2994a,#c0571d)' },
+  { id: 'alien', emoji: '👾', bg: 'linear-gradient(135deg,#43c6ac,#277a6a)' },
+  { id: 'robot', emoji: '🤖', bg: 'linear-gradient(135deg,#757f9a,#4a5068)' },
+  { id: 'crown', emoji: '👑', bg: 'linear-gradient(135deg,#1c4fb8,#2f7bff 50%,#8fb7ff)', diamant: true },
+  { id: 'gem', emoji: '💎', bg: 'linear-gradient(135deg,#0d1e45,#2f7bff)', diamant: true },
+  { id: 'dragon', emoji: '🐉', bg: 'linear-gradient(135deg,#134e5e,#71b280)', diamant: true },
+  { id: 'unicorn', emoji: '🦄', bg: 'linear-gradient(135deg,#a770ef,#cf8bf3,#fdb99b)', diamant: true },
+  { id: 'fire', emoji: '🔥', bg: 'linear-gradient(135deg,#7a1712,#f12711,#f5af19)', diamant: true },
+  { id: 'star', emoji: '🌟', bg: 'linear-gradient(135deg,#232526,#414345)', diamant: true },
+];
+const BANNERS = [
+  { id: 'night', bg: 'linear-gradient(135deg,#1f1f26,#2a2a35)' },
+  { id: 'ocean', bg: 'linear-gradient(135deg,#0f2a4a,#1d5c8a)' },
+  { id: 'forest', bg: 'linear-gradient(135deg,#0f2f22,#2e6b4a)' },
+  { id: 'sunset', bg: 'linear-gradient(135deg,#4a1d3a,#b2453c)' },
+  { id: 'diamond', bg: 'linear-gradient(120deg,#0d1e45,#1c4fb8,#2f7bff,#1c4fb8,#0d1e45)', animated: true, diamant: true },
+  { id: 'aurora', bg: 'linear-gradient(120deg,#0b3d3a,#1f8a70,#6c4bb4,#1f8a70,#0b3d3a)', animated: true, diamant: true },
+  { id: 'galaxy', bg: 'radial-gradient(circle at 20% 30%,#ffffff22 0 1px,transparent 2px),radial-gradient(circle at 70% 60%,#ffffff33 0 1px,transparent 2px),linear-gradient(135deg,#0b0b2a,#3b1d6e,#0b0b2a)', diamant: true },
+  { id: 'gold', bg: 'linear-gradient(120deg,#3a2a05,#b8860b,#f5d76e,#b8860b,#3a2a05)', animated: true, diamant: true },
+];
+
+/** The avatar and background actually shown: Diamant ones fall back to none when Diamant ends. */
+function cosmetics(u: { avatar?: string; banner?: string }, plan: string | null | undefined) {
+  const ok = (item?: { diamant?: boolean }) => !!item && (!item.diamant || plan === 'diamant');
+  const a = AVATARS.find((x) => x.id === u.avatar);
+  const b = BANNERS.find((x) => x.id === u.banner);
+  return { avatar: ok(a) ? a!.id : '', banner: ok(b) ? b!.id : '' };
+}
+
+/** What a game may unlock for this player, from the plan's feature table. */
+function perksFor(plan: string | null | undefined) {
+  const out: Record<string, boolean> = {};
+  for (const f of PLAN_FEATURES) out[f.key] = isPlan(plan) && !!f.plans[plan];
+  return out;
+}
+
 async function claimedIds(env: Env, userId: number) {
   const { results } = await env.DB.prepare('SELECT game_id FROM subscription_claims WHERE user_id = ?').bind(userId).all<{ game_id: number }>();
   return new Set(results.map((r) => r.game_id));
@@ -247,6 +290,49 @@ async function activeSubscription(env: Env, userId: number) {
     `SELECT id, plan, period_months, price_mad, started_at, expires_at, cancelled FROM subscriptions
       WHERE user_id = ? AND expires_at > datetime('now') ORDER BY expires_at DESC LIMIT 1`,
   ).bind(userId).first<{ id: number; plan: string; period_months: number; price_mad: number; started_at: string; expires_at: string; cancelled: number }>();
+}
+
+// ---------- rate limiting ----------
+// Counters live in D1. A rule is [key, max attempts, window in minutes].
+type Rule = [string, number, number];
+const clientIp = (req: Request) => req.headers.get('CF-Connecting-IP') || 'local';
+
+async function checkLimits(env: Env, rules: Rule[]) {
+  for (const [key, max] of rules) {
+    const r = await env.DB.prepare(
+      `SELECT count, CAST((julianday(reset_at) - julianday('now')) * 1440 AS INTEGER) + 1 AS mins
+         FROM rate_limits WHERE key = ? AND reset_at > datetime('now')`,
+    ).bind(key).first<{ count: number; mins: number }>();
+    if (r && r.count >= max) {
+      throw new HttpError(429, `Trop de tentatives. Réessaie dans ${r.mins} minute${r.mins > 1 ? 's' : ''}.`);
+    }
+  }
+}
+
+async function countAttempt(env: Env, rules: Rule[]) {
+  await env.DB.batch(rules.map(([key, , minutes]) => env.DB.prepare(
+    `INSERT INTO rate_limits (key, count, reset_at) VALUES (?, 1, datetime('now', ?))
+     ON CONFLICT(key) DO UPDATE SET
+       count = CASE WHEN rate_limits.reset_at <= datetime('now') THEN 1 ELSE rate_limits.count + 1 END,
+       reset_at = CASE WHEN rate_limits.reset_at <= datetime('now') THEN excluded.reset_at ELSE rate_limits.reset_at END`,
+  ).bind(key, `+${minutes} minutes`)));
+  if (Math.random() < 0.02) await env.DB.prepare(`DELETE FROM rate_limits WHERE reset_at <= datetime('now')`).run();
+}
+
+/**
+ * Refuses when a limit is reached, then runs fn. Failed attempts (a 4xx error such as a wrong
+ * password or code) always count; successful ones count too when countSuccess is set.
+ */
+async function limited<T>(env: Env, rules: Rule[], fn: () => Promise<T>, countSuccess = false): Promise<T> {
+  await checkLimits(env, rules);
+  try {
+    const r = await fn();
+    if (countSuccess) await countAttempt(env, rules);
+    return r;
+  } catch (e) {
+    if (e instanceof HttpError && e.status >= 400 && e.status < 500 && e.status !== 429) await countAttempt(env, rules);
+    throw e;
+  }
 }
 
 // ---------- promo codes ----------
@@ -278,6 +364,10 @@ function scopeMatches(c: { scope: string; target: string | null }, item: PromoIt
  * who used it, to run with the purchase. Call it only once everything else about the purchase is valid.
  */
 async function redeemCode(env: Env, user: User, raw: unknown, item: PromoItem) {
+  return limited(env, [[`promo:${user.id}`, 5, 15]], () => redeemCodeNow(env, user, raw, item));
+}
+
+async function redeemCodeNow(env: Env, user: User, raw: unknown, item: PromoItem) {
   const code = normCode(raw);
   if (!code) throw new HttpError(400, 'Un code promo est nécessaire pour cet achat');
   const c = await env.DB.prepare(
@@ -324,13 +414,14 @@ route('GET', '/api/health', async () => json({ ok: true, name: 'gru-launcher-api
 
 // --- auth
 route('POST', '/api/auth/check-email', async (req, env) => {
+  await limited(env, [[`check:${clientIp(req)}`, 30, 15]], async () => {}, true);
   const { email } = await body<{ email: string }>(req);
   const e = normEmail(email);
   const u = await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(e).first();
   return json({ email: e, exists: !!u });
 });
 
-route('POST', '/api/auth/register', async (req, env) => {
+route('POST', '/api/auth/register', async (req, env) => limited(env, [[`register:${clientIp(req)}`, 5, 60]], async () => {
   const b = await body<{ email: string; password: string; display_name?: string }>(req);
   const email = normEmail(b.email);
   const password = checkPassword(b.password);
@@ -346,11 +437,12 @@ route('POST', '/api/auth/register', async (req, env) => {
   const userId = Number(res.meta.last_row_id);
   const token = await createSession(env, userId);
   return json({ token, user: { id: userId, email, display_name: name, is_admin: !!isAdmin } }, 201);
-});
+}, true));
 
 route('POST', '/api/auth/login', async (req, env) => {
   const b = await body<{ email: string; password: string }>(req);
   const email = normEmail(b.email);
+  return limited(env, [[`login:${email}`, 5, 15], [`login-ip:${clientIp(req)}`, 20, 15]], async () => {
   const row = await env.DB.prepare(
     'SELECT id, email, display_name, is_admin, password_hash, password_salt FROM users WHERE email = ?',
   ).bind(email).first<any>();
@@ -363,7 +455,9 @@ route('POST', '/api/auth/login', async (req, env) => {
   if (!timingSafeEqual(hash, row.password_hash)) throw new HttpError(401, 'E-mail ou mot de passe incorrect');
   const token = await createSession(env, row.id);
   await env.DB.prepare(`DELETE FROM sessions WHERE expires_at < datetime('now')`).run();
+  await env.DB.prepare('DELETE FROM rate_limits WHERE key = ?').bind(`login:${email}`).run();
   return json({ token, user: { id: row.id, email: row.email, display_name: row.display_name, is_admin: !!row.is_admin } });
+  });
 });
 
 route('POST', '/api/auth/logout', async (req, env) => {
@@ -375,6 +469,7 @@ route('POST', '/api/auth/logout', async (req, env) => {
 route('POST', '/api/auth/forgot', async (req, env) => {
   const { email } = await body<{ email: string }>(req);
   const e = normEmail(email);
+  await limited(env, [[`forgot:${e}`, 3, 60], [`forgot-ip:${clientIp(req)}`, 10, 60]], async () => {}, true);
   const u = await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(e).first<{ id: number }>();
   let mailed = false;
   if (u) {
@@ -393,6 +488,7 @@ route('POST', '/api/auth/forgot', async (req, env) => {
 route('POST', '/api/auth/reset', async (req, env) => {
   const b = await body<{ email: string; code: string; password: string }>(req);
   const e = normEmail(b.email);
+  return limited(env, [[`reset:${e}`, 5, 15]], async () => {
   const password = checkPassword(b.password);
   const u = await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(e).first<{ id: number }>();
   if (!u) throw new HttpError(400, 'Code invalide ou expiré');
@@ -409,6 +505,7 @@ route('POST', '/api/auth/reset', async (req, env) => {
   ]);
   const token = await createSession(env, u.id);
   return json({ ok: true, token });
+  });
 });
 
 // --- user
@@ -417,14 +514,26 @@ route('GET', '/api/me', async (req, env) => {
   const sub = await activeSubscription(env, u.id);
   const claims = sub?.plan === 'essentiel' ? (await claimedIds(env, u.id)).size : 0;
   return json({
-    user: { ...u, is_admin: !!u.is_admin },
+    user: { ...u, is_admin: !!u.is_admin, ...cosmetics(u, sub?.plan) },
     subscription: sub ? { ...sub, cancelled: !!sub.cancelled, claims, claim_limit: sub.plan === 'essentiel' ? ESSENTIEL_CLAIMS : null } : null,
   });
 });
 
 route('PUT', '/api/me', async (req, env) => {
   const u = await requireUser(req, env);
-  const b = await body<{ display_name?: string; current_password?: string; new_password?: string }>(req);
+  const b = await body<{ display_name?: string; current_password?: string; new_password?: string; avatar?: string; banner?: string }>(req);
+  if (b.avatar !== undefined || b.banner !== undefined) {
+    const plan = (await activeSubscription(env, u.id))?.plan;
+    for (const [k, list] of [['avatar', AVATARS], ['banner', BANNERS]] as const) {
+      const v = (b as any)[k];
+      if (v === undefined) continue;
+      if (v === '') { await env.DB.prepare(`UPDATE users SET ${k} = '' WHERE id = ?`).bind(u.id).run(); continue; }
+      const item = (list as readonly { id: string; diamant?: boolean }[]).find((x) => x.id === v);
+      if (!item) throw new HttpError(400, 'Élément de profil inconnu');
+      if (item.diamant && plan !== 'diamant') throw new HttpError(403, 'Réservé aux membres Diamant');
+      await env.DB.prepare(`UPDATE users SET ${k} = ? WHERE id = ?`).bind(v, u.id).run();
+    }
+  }
   if (b.display_name !== undefined) {
     const n = String(b.display_name).trim().slice(0, 32);
     if (!n) throw new HttpError(400, 'Nom invalide');
@@ -438,6 +547,45 @@ route('PUT', '/api/me', async (req, env) => {
     await env.DB.prepare('UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?').bind(np.hash, np.salt, u.id).run();
   }
   return json({ ok: true });
+});
+
+route('GET', '/api/profile/cosmetics', async () => json({ avatars: AVATARS, banners: BANNERS }));
+
+// --- game link: the launcher asks for a token when it starts a game, and passes it to the game
+// (environment variables GRU_API_URL, GRU_GAME_TOKEN, GRU_GAME_SLUG). The game reads the player's
+// perks with GET /api/game/me. The token works for nothing else and expires after 24 hours.
+route('POST', '/api/games/:slug/session', async (req, env, p) => {
+  const u = await requireUser(req, env);
+  const g = await env.DB.prepare('SELECT id FROM games WHERE slug = ?').bind(p.slug).first<{ id: number }>();
+  if (!g) throw new HttpError(404, 'Jeu introuvable');
+  const token = randomHex(32);
+  await env.DB.batch([
+    env.DB.prepare(`DELETE FROM game_sessions WHERE expires_at < datetime('now') OR (user_id = ? AND game_id = ?)`).bind(u.id, g.id),
+    env.DB.prepare(`INSERT INTO game_sessions (token_hash, user_id, game_id, expires_at) VALUES (?, ?, ?, datetime('now', '+24 hours'))`)
+      .bind(await sha256(token), u.id, g.id),
+  ]);
+  return json({ token, expires_in: 86400 });
+});
+
+route('GET', '/api/game/me', async (req, env) => {
+  const t = bearer(req);
+  const s = t ? await env.DB.prepare(
+    `SELECT gs.user_id, gs.game_id, u.display_name, u.avatar, u.banner, g.slug, g.title, g.diamond_only
+       FROM game_sessions gs JOIN users u ON u.id = gs.user_id JOIN games g ON g.id = gs.game_id
+      WHERE gs.token_hash = ? AND gs.expires_at > datetime('now')`,
+  ).bind(await sha256(t)).first<any>() : null;
+  if (!s) throw new HttpError(401, 'Jeton de jeu invalide ou expiré');
+  const sub = await activeSubscription(env, s.user_id);
+  const bought = !!(await env.DB.prepare('SELECT 1 FROM purchases WHERE user_id = ? AND game_id = ?').bind(s.user_id, s.game_id).first());
+  const claimed = (await claimedIds(env, s.user_id)).has(s.game_id);
+  return json({
+    player: { id: s.user_id, name: s.display_name, ...cosmetics(s, sub?.plan) },
+    game: { slug: s.slug, title: s.title },
+    owns_game: bought || planCovers(sub?.plan, s, claimed),
+    plan: sub?.plan ?? null,
+    plan_expires_at: sub?.expires_at ?? null,
+    perks: perksFor(sub?.plan),
+  });
 });
 
 // --- catalogue
@@ -481,12 +629,15 @@ route('GET', '/api/games/:slug', async (req, env, p, url) => {
   return json({ game: { ...gamePublic(g, url.origin), owned, wishlisted, claimed } });
 });
 
-route('GET', '/api/news', async (_req, env, _p, url) => {
+route('GET', '/api/news', async (req, env, _p, url) => {
+  // "Offres membres" (members_only) are shown to subscribers and admins only.
+  const u = await getUser(req, env);
+  const member = !!u && (!!u.is_admin || !!(await activeSubscription(env, u.id)));
   const { results } = await env.DB.prepare(
     `SELECT n.*, g.slug AS game_slug, g.title AS game_title FROM news n LEFT JOIN games g ON g.id = n.game_id
-      ORDER BY n.published_at DESC, n.id DESC LIMIT 50`,
-  ).all<any>();
-  return json({ news: results.map((n) => ({ ...n, image_url: absolutize(n.image_url, url.origin) })) });
+      WHERE n.members_only = 0 OR ?1 ORDER BY n.published_at DESC, n.id DESC LIMIT 50`,
+  ).bind(member ? 1 : 0).all<any>();
+  return json({ news: results.map((n) => ({ ...n, members_only: !!n.members_only, image_url: absolutize(n.image_url, url.origin) })) });
 });
 
 // --- purchases & library
@@ -702,8 +853,8 @@ route('POST', '/api/admin/news', async (req, env) => {
   await requireAdmin(req, env);
   const b = await body<any>(req);
   if (!b.title) throw new HttpError(400, 'title requis');
-  const r = await env.DB.prepare('INSERT INTO news (title, summary, body, image_url, game_id) VALUES (?, ?, ?, ?, ?)')
-    .bind(b.title, b.summary || '', b.body || '', b.image_url || '', b.game_id ?? null).run();
+  const r = await env.DB.prepare('INSERT INTO news (title, summary, body, image_url, game_id, members_only) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(b.title, b.summary || '', b.body || '', b.image_url || '', b.game_id ?? null, b.members_only ? 1 : 0).run();
   return json({ id: r.meta.last_row_id }, 201);
 });
 
@@ -711,8 +862,8 @@ route('PUT', '/api/admin/news/:id', async (req, env, p) => {
   await requireAdmin(req, env);
   const b = await body<any>(req);
   if (!b.title) throw new HttpError(400, 'title requis');
-  await env.DB.prepare('UPDATE news SET title = ?, summary = ?, body = ?, image_url = ?, game_id = ? WHERE id = ?')
-    .bind(b.title, b.summary || '', b.body || '', b.image_url || '', b.game_id || null, Number(p.id)).run();
+  await env.DB.prepare('UPDATE news SET title = ?, summary = ?, body = ?, image_url = ?, game_id = ?, members_only = ? WHERE id = ?')
+    .bind(b.title, b.summary || '', b.body || '', b.image_url || '', b.game_id || null, b.members_only ? 1 : 0, Number(p.id)).run();
   return json({ ok: true });
 });
 
@@ -807,6 +958,31 @@ route('DELETE', '/api/admin/codes/:id', async (req, env, p) => {
   await requireAdmin(req, env);
   await env.DB.prepare('DELETE FROM promo_codes WHERE id = ?').bind(Number(p.id)).run();
   return json({ ok: true });
+});
+
+// --- images (uploaded from the admin page, stored in D1)
+const IMAGE_TYPES = ['image/webp', 'image/png', 'image/jpeg', 'image/gif'];
+const IMAGE_MAX = 1_900_000; // D1 keeps a value up to ~2 MB
+
+route('POST', '/api/admin/images', async (req, env, _p, url) => {
+  await requireAdmin(req, env);
+  const mime = (req.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  if (!IMAGE_TYPES.includes(mime)) throw new HttpError(415, 'Format accepté : WebP, PNG, JPEG ou GIF');
+  const data = await req.arrayBuffer();
+  if (!data.byteLength) throw new HttpError(400, 'Image vide');
+  if (data.byteLength > IMAGE_MAX) throw new HttpError(413, 'Image trop lourde (1,9 Mo maximum)');
+  const r = await env.DB.prepare('INSERT INTO images (mime, data, size) VALUES (?, ?, ?)').bind(mime, data, data.byteLength).run();
+  const id = Number(r.meta.last_row_id);
+  return json({ id, url: `/api/images/${id}`, full_url: `${url.origin}/api/images/${id}` }, 201);
+});
+
+route('GET', '/api/images/:id', async (_req, env, p) => {
+  const img = await env.DB.prepare('SELECT mime, data FROM images WHERE id = ?').bind(Number(p.id)).first<{ mime: string; data: ArrayBuffer | number[] }>();
+  if (!img) throw new HttpError(404, 'Image introuvable');
+  const bytes = img.data instanceof ArrayBuffer ? img.data : new Uint8Array(img.data);
+  return new Response(bytes, {
+    headers: { 'Content-Type': img.mime, 'Cache-Control': 'public, max-age=31536000, immutable', ...CORS },
+  });
 });
 
 // ---------- entry ----------

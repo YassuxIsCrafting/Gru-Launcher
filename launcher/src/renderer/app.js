@@ -145,6 +145,53 @@ function closeMenu() { $$('.menu').forEach((m) => m.remove()); document.removeEv
 $$('[data-win]').forEach((b) => b.addEventListener('click', () => window.gru.window[b.dataset.win]()));
 window.gru.onToast((t) => toast(t.text, t.type));
 
+// ---------------- launcher auto-update ----------------
+// The main process checks GitHub Releases, downloads in the background and installs on quit.
+S.update = { state: 'idle' };
+const appShown = () => !$('#app').hidden;
+function onUpdateState(s) {
+  const was = S.update.state;
+  S.update = s || { state: 'idle' };
+  if (!appShown()) return;
+  renderSidebar();
+  const st = $('#upd-status');
+  if (st) st.textContent = updateStatusText();
+  if (S.update.state === 'ready' && was !== 'ready') toast(`La version ${S.update.version} du launcher est prête. Redémarre pour l'installer.`, 'ok');
+}
+window.gru.update.get().then(onUpdateState);
+window.gru.update.onState(onUpdateState);
+
+function updateStatusText() {
+  const u = S.update;
+  return {
+    dev: 'Mises à jour désactivées en mode développement',
+    checking: 'Recherche de mises à jour…',
+    latest: 'Tu as la dernière version',
+    downloading: `Téléchargement de la version ${u.version || ''}… ${u.percent || 0} %`,
+    ready: `Version ${u.version} prête, redémarre pour l'installer`,
+    error: 'Impossible de vérifier les mises à jour pour le moment',
+  }[u.state] || '';
+}
+
+function updateHtml() {
+  const u = S.update;
+  if (u.state === 'ready') return `<button class="sb-update" id="sb-update">${ICON.download}<div><b>Mise à jour ${esc(u.version)}</b><span>Redémarrer pour l'installer</span></div></button>`;
+  if (u.state === 'downloading') return `<div class="sb-update dl"><div><b>Mise à jour ${esc(u.version || '')}</b><span>Téléchargement… ${u.percent || 0} %</span></div><div class="bar" style="width:${u.percent || 0}%"></div></div>`;
+  return '';
+}
+
+function installUpdate() {
+  const busy = Object.values(S.downloads).some((d) => d.phase === 'download' || d.phase === 'install');
+  const playing = Object.values(S.running).some(Boolean);
+  const doInstall = () => window.gru.update.install();
+  if (!busy && !playing) return doInstall();
+  modal(`<h2>Redémarrer maintenant ?</h2>
+    <p class="muted">${busy ? 'Un téléchargement de jeu est en cours, il sera interrompu.' : 'Un jeu est en cours, il risque de se fermer.'}
+      La mise à jour s'installera aussi toute seule la prochaine fois que tu fermeras le launcher.</p>
+    <div class="modal-actions" style="margin-top:20px"><button class="btn ghost" id="c">Plus tard</button><button class="btn primary" id="ok">Redémarrer</button></div>`,
+  (m, close) => { $('#c', m).onclick = close; $('#ok', m).onclick = () => { close(); doInstall(); }; });
+}
+
 // ================= AUTH =================
 const authState = { email: '' };
 
@@ -337,6 +384,72 @@ async function loadSession() {
   const me = await api('/me');
   S.user = me.user;
   S.sub = me.subscription;
+  if (!S.cosmetics) S.cosmetics = await api('/profile/cosmetics').catch(() => null);
+}
+
+const findAvatar = (id) => S.cosmetics?.avatars.find((a) => a.id === id);
+const findBanner = (id) => S.cosmetics?.banners.find((b) => b.id === id);
+/** The player's avatar: their chosen emoji tile, or the first letter of their name. */
+function avatarHtml(u, extra = '') {
+  const a = findAvatar(u.avatar);
+  const ring = S.sub && u === S.user ? `sub-${subPlan()}` : '';
+  return a
+    ? `<div class="avatar emoji ${ring} ${extra}" style="background:${attr(a.bg)}">${a.emoji}</div>`
+    : `<div class="avatar ${ring} ${extra}">${esc((u.display_name || '?')[0].toUpperCase())}</div>`;
+}
+const bannerStyle = (id) => { const b = findBanner(id); return b ? `background:${attr(b.bg)};background-size:${b.animated ? '300% 300%' : 'cover'}` : ''; };
+const bannerCls = (id) => (findBanner(id)?.animated ? 'anim' : '');
+
+/** Profile card: background, avatar, name and member badge. */
+function profileCard(u, av = u.avatar, bn = u.banner) {
+  const plan = S.sub ? subPlan() : null;
+  return `<div class="profile-card ${bannerCls(bn)}" style="${bannerStyle(bn)}">
+    ${avatarHtml({ ...u, avatar: av }, 'lg')}
+    <div><div class="pn">${esc(u.display_name)}</div>
+      ${plan ? `<span class="pill ${plan}">◆ Membre ${esc(subName())}</span>` : '<span class="pc-free">Compte gratuit</span>'}</div>
+  </div>`;
+}
+
+function editProfile() {
+  const c = S.cosmetics;
+  if (!c) return toast('Impossible de charger les éléments de profil', 'error');
+  const isDiamant = S.sub && subPlan() === 'diamant';
+  const pick = { avatar: S.user.avatar || '', banner: S.user.banner || '' };
+  const tile = (kind, it, inner, style) => {
+    const locked = it.diamant && !isDiamant;
+    return `<button class="pf-opt ${kind} ${locked ? 'locked' : ''} ${it.animated ? 'anim' : ''}" data-kind="${kind}" data-id="${attr(it.id)}" style="${style}"
+      title="${locked ? 'Réservé aux membres Diamant' : ''}">${inner}${it.diamant ? `<span class="pf-tag">${locked ? '🔒' : '◆'}</span>` : ''}</button>`;
+  };
+  modal(`<div class="pf-edit"><h2>Personnaliser mon profil</h2>
+    <div id="pf-prev">${profileCard(S.user)}</div>
+    <h3>Avatar</h3><div class="pf-grid">
+      <button class="pf-opt avatar-opt" data-kind="avatar" data-id="">${esc((S.user.display_name || '?')[0].toUpperCase())}</button>
+      ${c.avatars.map((a) => tile('avatar', a, a.emoji, `background:${a.bg}`)).join('')}</div>
+    <h3>Fond de profil</h3><div class="pf-grid wide">
+      <button class="pf-opt banner" data-kind="banner" data-id="" style="background:#1b1b21"><span class="muted" style="font-size:11px">Aucun</span></button>
+      ${c.banners.map((b) => tile('banner', b, '', `background:${b.bg};background-size:${b.animated ? '300% 300%' : 'cover'}`)).join('')}</div>
+    ${isDiamant ? '' : '<p class="pf-note">◆ Les avatars et fonds marqués d\'un cadenas sont réservés aux membres <b>Diamant</b>. <a href="#" id="pf-plans">Voir les abonnements</a></p>'}
+    <div class="modal-actions"><button class="btn ghost" id="c">Annuler</button><button class="btn primary" id="ok">Enregistrer</button></div></div>`,
+  (m, close) => {
+    const sync = () => {
+      $('#pf-prev', m).innerHTML = profileCard(S.user, pick.avatar, pick.banner);
+      $$('.pf-opt', m).forEach((b) => b.classList.toggle('on', pick[b.dataset.kind] === b.dataset.id));
+    };
+    sync();
+    $$('.pf-opt', m).forEach((b) => (b.onclick = () => {
+      if (b.classList.contains('locked')) return toast('Réservé aux membres Diamant', 'error');
+      pick[b.dataset.kind] = b.dataset.id; sync();
+    }));
+    const pl = $('#pf-plans', m); if (pl) pl.onclick = (e) => { e.preventDefault(); close(); go('diamant'); };
+    $('#c', m).onclick = close;
+    $('#ok', m).onclick = async () => {
+      setBusy($('#ok', m), true);
+      try {
+        await api('/me', { method: 'PUT', body: pick });
+        await loadSession(); close(); rerender(); toast('Profil enregistré', 'ok');
+      } catch (err) { toast(err.message, 'error'); setBusy($('#ok', m), false, 'Enregistrer'); }
+    };
+  });
 }
 
 async function logout(expired = false) {
@@ -412,18 +525,22 @@ function renderSidebar() {
     ${item('wishlist', 'heart', 'Liste de souhaits', 'wishlist')}
     ${item('downloads', 'download', 'Téléchargements', 'downloads', nDl ? `<span class="sb-badge">${nDl}</span>` : '')}
     <div class="sb-spacer"></div>
+    ${updateHtml()}
     ${S.sub
       ? item('diamant', 'diamond', `Membre ${subName()}`, 'diamant')
       : `<button class="sb-diamant" data-go="diamant"><div class="t">◆ ABONNEMENTS</div><div class="s">Essentiel, Gold ou Diamant : des jeux inclus chaque mois.</div></button>`}
     ${u.is_admin ? item('admin', 'shield', 'Administration', 'admin') : ''}
     ${item('settings', 'settings', 'Paramètres', 'settings')}
     <div class="sb-sep"></div>
-    <div class="sb-user" id="sb-user" title="Compte">
-      <div class="avatar ${S.sub ? `sub-${subPlan()}` : ''}">${esc((u.display_name || '?')[0].toUpperCase())}</div>
+    <div class="sb-user ${u.banner ? 'has-banner' : ''} ${bannerCls(u.banner)}" id="sb-user" title="Compte" style="${bannerStyle(u.banner)}">
+      ${avatarHtml(u)}
       <div><div class="n">${esc(u.display_name)}</div><div class="e">${esc(u.email)}</div></div>
     </div>`;
   $$('#sidebar [data-go]').forEach((b) => (b.onclick = () => go(b.dataset.go)));
+  const up = $('#sb-update');
+  if (up) up.onclick = installUpdate;
   $('#sb-user').onclick = (e) => popMenu(e.currentTarget, [
+    { label: 'Personnaliser mon profil', onClick: () => editProfile() },
     { label: 'Paramètres du compte', onClick: () => go('settings') },
     { label: 'Abonnements', onClick: () => go('diamant') },
     { label: 'Se déconnecter', danger: true, onClick: () => logout() },
@@ -516,7 +633,10 @@ async function doAction(act, slug, btn) {
     if (act === 'cancel') return window.gru.games.cancel(slug);
     if (act === 'play') {
       btn && (btn.disabled = true);
-      await window.gru.games.launch(slug);
+      // Game link: the game reads GRU_API_URL / GRU_GAME_TOKEN to unlock Battle Pass, skins... (GET /api/game/me).
+      const link = await api(`/games/${encodeURIComponent(slug)}/session`, { method: 'POST' })
+        .then((r) => ({ apiUrl: S.settings.apiUrl, token: r.token })).catch(() => null);
+      await window.gru.games.launch(slug, link);
       toast(`Lancement de ${g.title}…`, 'ok');
     }
     if (act === 'stop') await window.gru.games.stop(slug);
@@ -760,21 +880,21 @@ async function refreshBrowse() {
 
 let newsCache = [];
 async function viewNews() {
-  const { news } = await api('/news', { auth: false });
+  const { news } = await api('/news');
   newsCache = news;
   if (!news.length) return `<h1 class="page-title">Actus</h1><div class="empty"><h3>Pas encore d'actus</h3></div>`;
   return `<h1 class="page-title">Actus</h1><div class="news-grid">${news.map((n) => `
     <button class="news-card" data-news="${n.id}"><div class="img" style="background-image:url('${attr(n.image_url)}')"></div>
-      <div class="b"><div class="d">${fmtDate(n.published_at)}${n.game_title ? ` · ${esc(n.game_title)}` : ''}</div>
+      <div class="b"><div class="d">${n.members_only ? '<span class="pill diamant">◆ Offre membres</span> ' : ''}${fmtDate(n.published_at)}${n.game_title ? ` · ${esc(n.game_title)}` : ''}</div>
       <h3>${esc(n.title)}</h3><p>${esc(n.summary)}</p></div></button>`).join('')}</div>`;
 }
 async function viewArticle({ id }) {
-  if (!newsCache.length) newsCache = (await api('/news', { auth: false })).news;
+  if (!newsCache.length) newsCache = (await api('/news')).news;
   const n = newsCache.find((x) => x.id === id);
   if (!n) return `<div class="empty"><h3>Article introuvable</h3></div>`;
   return `<div class="article">
     <button class="auth-back" style="margin-top:20px" data-goto="news">${ICON.back}<span>Actus</span></button>
-    <div class="muted">${fmtDate(n.published_at)}</div><h1>${esc(n.title)}</h1>
+    <div class="muted">${n.members_only ? '<span class="pill diamant">◆ Offre membres</span> ' : ''}${fmtDate(n.published_at)}</div><h1>${esc(n.title)}</h1>
     ${n.image_url ? `<div class="img" style="background-image:url('${attr(n.image_url)}')"></div>` : ''}
     <div class="body">${esc(n.body || n.summary)}</div>
     ${n.game_slug ? `<div style="margin-top:28px"><button class="btn ghost" data-game="${attr(n.game_slug)}">Voir ${esc(n.game_title)}</button></div>` : ''}
@@ -1019,9 +1139,9 @@ const GAME_FORM = [
     { k: 'long_description', label: 'Description longue', type: 'textarea', rows: 5, wide: true },
   ]],
   ['Images', [
-    { k: 'cover_url', label: 'Jaquette (URL)', hint: 'ex. /images/mon-jeu-cover.webp', wide: true },
-    { k: 'hero_url', label: 'Bannière (URL)', wide: true },
-    { k: 'logo_url', label: 'Logo (URL, optionnel)', wide: true },
+    { k: 'cover_url', label: 'Jaquette', image: 1000, hint: 'format portrait, environ 3:4', wide: true },
+    { k: 'hero_url', label: 'Bannière', image: 1920, hint: 'format large, environ 16:9', wide: true },
+    { k: 'logo_url', label: 'Logo (optionnel)', image: 800, hint: 'PNG transparent conseillé, remplace le titre dans le carrousel', wide: true },
   ]],
   ['Téléchargement', [
     { k: 'download_url', label: 'URL du build', hint: 'lien GitHub Release (.zip, .exe ou setup)', wide: true },
@@ -1045,9 +1165,64 @@ function formField(f, v) {
   let input;
   if (f.type === 'textarea') input = `<textarea class="input" id="${id}" rows="${f.rows || 3}">${esc(val)}</textarea>`;
   else if (f.type === 'select') input = `<select class="input" id="${id}">${Object.entries(f.options).map(([o, l]) => `<option value="${o}" ${String(val) === o ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+  else if (f.image) input = `<div class="img-field">
+      <div class="img-prev">${val ? `<img src="${attr(absUrl(val))}" alt=""/>` : '<span>Aucune image</span>'}</div>
+      <div class="img-side"><input class="input" id="${id}" value="${attr(val)}" placeholder="URL, ou envoie une image"/>
+        <div><button type="button" class="btn ghost sm" data-upload="${f.k}" data-max="${f.image}">Choisir une image…</button>
+        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-file="${f.k}" hidden/></div></div></div>`;
   else if (f.type === 'check') return `<label class="adm-check"><input type="checkbox" id="${id}" ${val ? 'checked' : ''}/> ${esc(f.label)}</label>`;
   else input = `<input class="input" id="${id}" type="${f.type || 'text'}" ${f.step ? `step="${f.step}"` : ''} value="${attr(val)}"/>`;
   return `<div class="field ${f.wide ? 'wide' : ''}"><label for="${id}">${esc(f.label)}${f.req ? ' *' : ''}</label>${input}${f.hint ? `<small>${esc(f.hint)}</small>` : ''}</div>`;
+}
+
+/** Shrinks the picture to max px on its long side and converts it to WebP (GIFs are kept as they are). */
+async function prepareImage(file, max) {
+  if (file.type === 'image/gif') return file;
+  const bmp = await createImageBitmap(file);
+  const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  let blob;
+  for (const q of [0.9, 0.8, 0.7, 0.55]) {
+    blob = await new Promise((r) => c.toBlob(r, 'image/webp', q));
+    if (blob && blob.size <= 1_800_000) break;
+  }
+  return blob;
+}
+
+async function uploadImage(blob) {
+  let res;
+  try {
+    res = await fetch(`${S.settings.apiUrl}/api/admin/images`, {
+      method: 'POST', headers: { 'Content-Type': blob.type, Authorization: `Bearer ${S.token}` }, body: blob,
+    });
+  } catch { throw new Error('Impossible de joindre le serveur'); }
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(d.error || `Erreur ${res.status}`);
+  return d; // { id, url: "/api/images/12" }
+}
+
+/** "Choisir une image…" buttons: pick, shrink, upload, then put the URL in the field. */
+function wireImageFields(m) {
+  $$('[data-upload]', m).forEach((btn) => {
+    const k = btn.dataset.upload;
+    const file = $(`[data-file="${k}"]`, m), input = $(`#f-${k}`, m), prev = btn.closest('.img-field').querySelector('.img-prev');
+    const show = (u) => { prev.innerHTML = u ? `<img src="${attr(absUrl(u))}" alt=""/>` : '<span>Aucune image</span>'; };
+    input.addEventListener('change', () => show(input.value.trim()));
+    btn.onclick = () => file.click();
+    file.onchange = async () => {
+      const f = file.files[0]; file.value = '';
+      if (!f) return;
+      setBusy(btn, true);
+      try {
+        const { url } = await uploadImage(await prepareImage(f, Number(btn.dataset.max) || 1600));
+        input.value = url; show(url);
+        toast('Image envoyée', 'ok');
+      } catch (err) { toast(err.message, 'error'); }
+      setBusy(btn, false, 'Choisir une image…');
+    };
+  });
 }
 
 function readForm(m, groups) {
@@ -1082,6 +1257,7 @@ function editGame(g) {
     <div class="modal-actions adm-actions">${g ? '<button class="btn danger" id="del" style="margin-right:auto">Supprimer</button>' : ''}
       <button class="btn ghost" id="c">Annuler</button><button class="btn primary" id="ok">Enregistrer</button></div></div>`,
   (m, close) => {
+    wireImageFields(m);
     $('#c', m).onclick = close;
     if (g) $('#del', m).onclick = () => { close(); confirmDelete(`« ${g.title} »`, async () => { await api(`/admin/games/${g.id}`, { method: 'DELETE' }); adminDone('Jeu supprimé'); }); };
     $('#ok', m).onclick = async () => {
@@ -1105,13 +1281,15 @@ function editNews(n, games) {
     { k: 'title', label: 'Titre', req: true, wide: true },
     { k: 'summary', label: 'Résumé', type: 'textarea', rows: 2, wide: true },
     { k: 'body', label: 'Article', type: 'textarea', rows: 7, wide: true },
-    { k: 'image_url', label: 'Image (URL)', hint: 'ex. /images/diamant.webp', wide: true },
+    { k: 'image_url', label: 'Image', image: 1600, wide: true },
+    { k: 'members_only', label: 'Offre membres : visible seulement par les abonnés (mets-y un code promo, une réduction…)', type: 'check', wide: true },
     { k: 'game_id', label: 'Jeu lié', type: 'select', wide: true, options: { '': '— Aucun —', ...Object.fromEntries(games.map((g) => [String(g.id), g.title])) } },
   ]]];
   modal(`<div class="adm-form"><h2>${n ? "Modifier l'actu" : 'Nouvelle actu'}</h2>
     <div class="adm-grid">${NEWS_FORM[0][1].map((f) => formField(f, v[f.k])).join('')}</div>
     <div class="modal-actions adm-actions"><button class="btn ghost" id="c">Annuler</button><button class="btn primary" id="ok">${n ? 'Enregistrer' : 'Publier'}</button></div></div>`,
   (m, close) => {
+    wireImageFields(m);
     $('#c', m).onclick = close;
     $('#ok', m).onclick = async () => {
       const data = readForm(m, NEWS_FORM);
@@ -1263,7 +1441,7 @@ async function viewAdmin({ tab = 'games' } = {}) {
       <div class="adm-list">${news.map((n) => `
         <div class="adm-row">
           ${n.image_url ? `<img src="${attr(n.image_url)}" alt=""/>` : '<div class="adm-ph"></div>'}
-          <div class="adm-main"><b>${esc(n.title)}</b><span>${fmtDate(n.published_at)}${n.game_title ? ` · ${esc(n.game_title)}` : ''}</span></div>
+          <div class="adm-main"><b>${esc(n.title)}${n.members_only ? ' <span class="pill diamant">◆ Membres</span>' : ''}</b><span>${fmtDate(n.published_at)}${n.game_title ? ` · ${esc(n.game_title)}` : ''}</span></div>
           <div class="adm-pills"><button class="btn ghost sm" data-edit-news="${n.id}">Modifier</button><button class="btn danger sm" data-del-news="${n.id}">Supprimer</button></div>
         </div>`).join('') || '<div class="empty">Aucune actu.</div>'}</div>`;
   } else if (tab === 'codes') {
@@ -1305,6 +1483,8 @@ async function viewSettings() {
   S.settings = await window.gru.settings.get();
   const u = S.user;
   return `<div class="settings"><h1 class="page-title">Paramètres</h1>
+    <div class="set-card"><h3>Profil</h3>${profileCard(u)}
+      <div style="margin-top:14px"><button class="btn ghost" id="edit-profile">Personnaliser l'avatar et le fond</button></div></div>
     <div class="set-card"><h3>Compte</h3>
       <div class="set-row"><div class="field"><label>Adresse e-mail</label><input class="input" value="${attr(u.email)}" disabled/></div></div>
       <div class="set-row"><div class="field"><label for="dn">Nom d'affichage</label><input class="input" id="dn" maxlength="32" value="${attr(u.display_name)}"/></div>
@@ -1324,11 +1504,19 @@ async function viewSettings() {
         <button class="btn ghost" id="save-api">Enregistrer</button></div>
     </div>
     <div class="set-card" style="display:flex;justify-content:space-between;align-items:center">
-      <div><b>Gru Launcher</b> <span class="muted">v${esc(S.settings.version)}</span></div>
-      <button class="btn danger" id="logout">${ICON.logout} Se déconnecter</button>
+      <div><b>Gru Launcher</b> <span class="muted">v${esc(S.settings.version)}</span>
+        <div class="muted" id="upd-status" style="font-size:12px;margin-top:4px">${esc(updateStatusText())}</div></div>
+      <div style="display:flex;gap:10px">
+        ${S.update.state === 'ready' ? '<button class="btn primary" id="upd-install">Redémarrer et mettre à jour</button>'
+          : S.update.state !== 'dev' ? '<button class="btn ghost" id="upd-check">Rechercher des mises à jour</button>' : ''}
+      <button class="btn danger" id="logout">${ICON.logout} Se déconnecter</button></div>
     </div></div>`;
 }
 ROUTES.settings.mount = (view) => {
+  const uc = $('#upd-check', view), ui = $('#upd-install', view);
+  if (uc) uc.onclick = async () => { setBusy(uc, true); await window.gru.update.check(); setBusy(uc, false, 'Rechercher des mises à jour'); };
+  if (ui) ui.onclick = installUpdate;
+  $('#edit-profile', view).onclick = () => editProfile();
   $('#save-dn', view).onclick = async () => {
     try { await api('/me', { method: 'PUT', body: { display_name: $('#dn', view).value } }); await loadSession(); renderSidebar(); toast('Nom mis à jour', 'ok'); }
     catch (err) { toast(err.message, 'error'); }

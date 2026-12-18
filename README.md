@@ -38,7 +38,46 @@ npm start
 
 Build the Windows installer with `npm run dist` (output in `launcher/dist/`). The GitHub Action `.github/workflows/release.yml` builds it on every `v*` tag and attaches it to the release.
 
+**Auto-update**: installed launchers check the GitHub releases at start-up and every 4 hours, download a newer version in the background, and install it when the player clicks *Redémarrer* or closes the launcher. To ship an update:
+
+1. Raise `version` in `launcher/package.json` (for example `1.1.1`) and commit.
+2. Push a matching tag: `git tag v1.1.1` then `git push origin v1.1.1`. The Action checks that the tag matches the version, builds, and publishes the release with `latest.yml`, which is what the launchers read.
+
+Launchers older than 1.1.0 have no auto-update: those players must install 1.1.0 by hand once.
+
 The API URL is set in `launcher/src/config.json`. You can also change it in the app under *Paramètres → Serveur*.
+
+## Linking a game to subscriptions (Battle Pass, skins…)
+
+When the launcher starts a game, it passes three environment variables to it:
+
+| Variable | Value |
+| --- | --- |
+| `GRU_API_URL` | the API address |
+| `GRU_GAME_TOKEN` | a token for this player and this game, valid 24 hours, that can do nothing else |
+| `GRU_GAME_SLUG` | the game's slug |
+
+The game calls `GET <GRU_API_URL>/api/game/me` with the header `Authorization: Bearer <GRU_GAME_TOKEN>`. The answer looks like this:
+
+```json
+{ "player": { "id": 14, "name": "Yasser", "avatar": "crown", "banner": "aurora" },
+  "owns_game": true, "plan": "diamant", "plan_expires_at": "2027-01-18 08:01:16",
+  "perks": { "battle_pass": true, "exclusive_skins": true, "online_multiplayer": true, "...": true } }
+```
+
+In Unity, read the token with `System.Environment.GetEnvironmentVariable("GRU_GAME_TOKEN")`, then send the request with `UnityWebRequest`. With no token (the game was started outside the launcher), treat the player as a free player.
+
+Other member perks live in the launcher:
+
+- Avatars and profile backgrounds, some reserved for Diamant (*Personnaliser mon profil*).
+- Members-only offers: a news item ticked "Offre membres" in the admin page is shown only to subscribers.
+
+## Limits
+
+- 5 wrong passwords per account per 15 minutes (20 per IP address).
+- 5 wrong reset codes per 15 minutes, and 3 reset e-mails per hour.
+- 5 account sign-ups per IP address per hour.
+- 5 wrong promo codes per account per 15 minutes.
 
 ## Server (Cloudflare)
 

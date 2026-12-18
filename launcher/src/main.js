@@ -92,7 +92,39 @@ function send(channel, payload) {
 app.on('second-instance', () => {
   if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
 });
-app.whenReady().then(() => { if (gotLock) { loadStore(); createWindow(); } });
+app.whenReady().then(() => { if (gotLock) { loadStore(); createWindow(); setupUpdater(); } });
+
+// ---------------- launcher auto-update (GitHub Releases) ----------------
+// Checks at start-up and every 4 hours, downloads in the background, installs on the next quit
+// or right away when the player clicks "Redémarrer".
+let updateState = { state: 'idle' };
+let checkForUpdate = async () => {};
+let installUpdate = () => false;
+function setUpdateState(s) { updateState = s; send('update:state', s); }
+
+function setupUpdater() {
+  if (!app.isPackaged) { updateState = { state: 'dev' }; return; } // `npm start`: nothing to update
+  const { autoUpdater } = require('electron-updater');
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.on('checking-for-update', () => setUpdateState({ state: 'checking' }));
+  autoUpdater.on('update-not-available', () => setUpdateState({ state: 'latest' }));
+  autoUpdater.on('update-available', (i) => setUpdateState({ state: 'downloading', version: i.version, percent: 0 }));
+  autoUpdater.on('download-progress', (p) => setUpdateState({ ...updateState, state: 'downloading', percent: Math.round(p.percent) }));
+  autoUpdater.on('update-downloaded', (i) => setUpdateState({ state: 'ready', version: i.version }));
+  autoUpdater.on('error', (e) => { console.error('auto-update:', e?.message || e); setUpdateState({ state: 'error' }); });
+  checkForUpdate = async () => { await autoUpdater.checkForUpdates().catch(() => {}); };
+  installUpdate = () => {
+    if (updateState.state !== 'ready') return false;
+    setImmediate(() => autoUpdater.quitAndInstall(true, true)); // silent, then relaunch
+    return true;
+  };
+  setTimeout(checkForUpdate, 3000);
+  setInterval(checkForUpdate, 4 * 60 * 60 * 1000);
+}
+ipcMain.handle('update:get', () => updateState);
+ipcMain.handle('update:check', () => checkForUpdate());
+ipcMain.handle('update:install', () => installUpdate());
 app.on('window-all-closed', () => app.quit());
 
 // ---------------- IPC: window / settings / auth ----------------
@@ -278,14 +310,21 @@ ipcMain.handle('games:cancel', (_e, slug) => {
   return true;
 });
 
-ipcMain.handle('games:launch', async (_e, slug) => {
+// link = { apiUrl, token } from the renderer: the game reads its player's perks with them
+// (GET <GRU_API_URL>/api/game/me with "Authorization: Bearer <GRU_GAME_TOKEN>").
+ipcMain.handle('games:launch', async (_e, slug, link) => {
   const s = loadStore();
   const info = s.installed[slug];
   if (!info) throw new Error("Ce jeu n'est pas installé");
   if (running.has(slug)) throw new Error('Le jeu est déjà lancé');
   const exe = path.join(info.dir, info.exe);
   if (!fs.existsSync(exe)) throw new Error('Fichiers du jeu introuvables — réinstalle le jeu');
-  const child = spawn(exe, [], { cwd: path.dirname(exe), detached: true, stdio: 'ignore' });
+  const env = { ...process.env, GRU_GAME_SLUG: slug };
+  if (link && typeof link.token === 'string' && /^[0-9a-f]{64}$/.test(link.token)) {
+    env.GRU_API_URL = String(link.apiUrl || loadStore().settings.apiUrl);
+    env.GRU_GAME_TOKEN = link.token;
+  }
+  const child = spawn(exe, [], { cwd: path.dirname(exe), detached: true, stdio: 'ignore', env });
   const start = Date.now();
   running.set(slug, { child, start });
   info.lastPlayed = new Date().toISOString();
