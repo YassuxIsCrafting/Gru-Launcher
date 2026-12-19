@@ -748,10 +748,15 @@ function checkout(g) {
   });
 }
 
+const TX_KIND = { topup: 'Recharge', game: 'Jeu', subscription: 'Abonnement', refund: 'Remboursement', admin: 'Équipe Gru' };
+const txHtml = (list) => (list.length ? `<div class="wtx">${list.map((t) => `<div class="wtx-row">
+        <div><b>${esc(t.label || TX_KIND[t.kind] || t.kind)}</b><div class="muted">${TX_KIND[t.kind] || ''} · ${fmtDate(t.created_at)}</div></div>
+        <span class="${t.amount_mad > 0 ? 'plus' : 'minus'}">${t.amount_mad > 0 ? '+' : '−'}${money(Math.abs(t.amount_mad))}</span></div>`).join('')}</div>`
+  : '<p class="muted" style="margin:0">Aucune opération pour le moment.</p>');
+
 async function viewWallet() {
   const w = await api('/wallet');
   setBalance(w.balance_mad);
-  const KIND = { topup: 'Recharge', game: 'Jeu', subscription: 'Abonnement', refund: 'Remboursement' };
   return `<div class="settings"><h1 class="page-title">Portefeuille</h1>
     <div class="wallet-card"><div><div class="wl">Solde disponible</div><div class="wb">${money(w.balance_mad)}</div>
       <div class="wl" style="margin-top:6px">Sert à acheter des jeux et des abonnements.</div></div>${ICON.wallet}</div>
@@ -760,10 +765,7 @@ async function viewWallet() {
         <button class="btn primary" id="wredeem">Recharger</button></div>
       <p class="muted" style="margin:0;font-size:12px">Les codes de recharge sont donnés par l'équipe Gru. Chaque code ajoute son montant à ton solde.</p></div>
     <div class="set-card"><h3>Historique</h3>
-      ${w.transactions.length ? `<div class="wtx">${w.transactions.map((t) => `<div class="wtx-row">
-        <div><b>${esc(t.label || KIND[t.kind] || t.kind)}</b><div class="muted">${KIND[t.kind] || ''} · ${fmtDate(t.created_at)}</div></div>
-        <span class="${t.amount_mad > 0 ? 'plus' : 'minus'}">${t.amount_mad > 0 ? '+' : '−'}${money(Math.abs(t.amount_mad))}</span></div>`).join('')}</div>`
-      : '<p class="muted" style="margin:0">Aucune opération pour le moment.</p>'}</div></div>`;
+      ${txHtml(w.transactions)}</div></div>`;
 }
 ROUTES.wallet.mount = (view) => {
   const el = $('#wcode', view), b = $('#wredeem', view);
@@ -1545,13 +1547,61 @@ async function viewAdmin({ tab = 'games' } = {}) {
         <td><b>${esc(u.display_name)}</b><div class="muted">${esc(u.email)}</div></td>
         <td>${fmtDate(u.created_at)}</td>
         <td>${u.plan ? `<span class="pill ${attr(u.plan)}">◆ ${esc(PLAN_NAME[u.plan] || u.plan)}</span>` : '<span class="muted">—</span>'}</td>
-        <td>${money(u.wallet_mad)}</td>
+        <td><button class="btn ghost sm" data-admin-wallet="${u.id}" title="Gérer le portefeuille">${money(u.wallet_mad)} · Gérer</button></td>
         <td>${u.purchases}</td>
         <td>${u.id === S.user.id ? '<span class="pill owned">Toi</span>'
           : `<button class="btn ${u.is_admin ? 'danger' : 'ghost'} sm" data-admin-user="${u.id}" data-to="${u.is_admin ? 0 : 1}">${u.is_admin ? 'Retirer admin' : 'Rendre admin'}</button>`}</td>
       </tr>`).join('')}</tbody></table>`;
   }
   return `<div class="toolbar"><h1 class="page-title">Administration</h1>${tabs}</div>${body}`;
+}
+/** Admin: credit, debit or set a player's balance. */
+async function adminWallet(id) {
+  let w;
+  try { w = await api(`/admin/users/${id}/wallet`); } catch (err) { return toast(err.message, 'error'); }
+  const ACT = { add: 'Ajouter', remove: 'Retirer', set: 'Fixer le solde' };
+  let act = 'add';
+  modal(`<h2>Portefeuille de ${esc(w.user.display_name)}</h2>
+    <p class="muted" style="margin:-10px 0 16px">${esc(w.user.email)} · solde actuel <b>${money(w.balance_mad)}</b></p>
+    <div class="seg" style="margin-bottom:16px">${Object.entries(ACT).map(([k, l]) => `<button type="button" data-wact="${k}" class="${k === act ? 'active' : ''}">${l}</button>`).join('')}</div>
+    <div class="field"><label>Montant (MAD)</label><input class="input" id="aw-amount" inputmode="decimal" placeholder="20" autocomplete="off"/></div>
+    <div class="field"><label>Motif (facultatif, le joueur le voit dans son historique)</label><input class="input" id="aw-note" maxlength="120" placeholder="Cadeau, remboursement…" autocomplete="off"/></div>
+    <p class="muted" id="aw-next" style="min-height:18px;margin:0 0 16px"></p>
+    <div class="modal-actions"><button class="btn ghost" id="aw-cancel">Annuler</button><button class="btn primary" id="aw-ok" disabled>Ajouter</button></div>
+    <h3 style="margin:22px 0 4px;font-size:15px">Historique</h3><div class="aw-hist">${txHtml(w.transactions)}</div>`, (m, close) => {
+    const inp = $('#aw-amount', m), ok = $('#aw-ok', m), out = $('#aw-next', m);
+    const read = () => {
+      const t = inp.value.trim().replace(/\s/g, '').replace(',', '.');
+      return /^\d+(\.\d{1,2})?$/.test(t) ? Number(t) : null;
+    };
+    const paint = () => {
+      const n = read(), cur = w.balance_mad;
+      const next = n === null ? null : Math.round((act === 'add' ? cur + n : act === 'remove' ? cur - n : n) * 100) / 100;
+      const valid = next !== null && next >= 0 && next <= 10000 && next !== cur;
+      out.textContent = next === null ? (inp.value.trim() ? 'Montant invalide (ex. 20 ou 5,50)' : '')
+        : next < 0 ? `Ce joueur n'a que ${money(cur)}` : next > 10000 ? 'Le solde ne peut pas dépasser 10 000 MAD' : `Nouveau solde : ${money(next)}`;
+      ok.disabled = !valid;
+      ok.textContent = ACT[act];
+    };
+    $$('[data-wact]', m).forEach((b) => (b.onclick = () => {
+      act = b.dataset.wact;
+      $$('[data-wact]', m).forEach((x) => x.classList.toggle('active', x === b));
+      paint(); inp.focus();
+    }));
+    inp.oninput = paint;
+    $('#aw-cancel', m).onclick = close;
+    ok.onclick = async () => {
+      setBusy(ok, true);
+      try {
+        const r = await api(`/admin/users/${id}/wallet`, { method: 'POST', body: { action: act, amount_mad: read(), note: $('#aw-note', m).value.trim() } });
+        if (id === S.user.id) setBalance(r.balance_mad);
+        toast(`${w.user.display_name} a maintenant ${money(r.balance_mad)}`, 'ok');
+        close(); rerender();
+      } catch (err) { toast(err.message, 'error'); setBusy(ok, false, ACT[act]); }
+    };
+    m.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT' && !ok.disabled) ok.click(); });
+    inp.focus();
+  });
 }
 ROUTES.admin.mount = (view, params) => {
   mountAdminCodes(view);
@@ -1565,6 +1615,7 @@ ROUTES.admin.mount = (view, params) => {
     const n = S.adminNews.find((x) => x.id === Number(b.dataset.delNews));
     confirmDelete(`l'actu « ${n.title} »`, async () => { await api(`/admin/news/${n.id}`, { method: 'DELETE' }); adminDone('Actu supprimée'); });
   }));
+  $$('[data-admin-wallet]', view).forEach((b) => (b.onclick = () => adminWallet(Number(b.dataset.adminWallet))));
   $$('[data-admin-user]', view).forEach((b) => (b.onclick = async () => {
     setBusy(b, true);
     try { await api(`/admin/users/${b.dataset.adminUser}`, { method: 'PUT', body: { is_admin: b.dataset.to === '1' } }); toast('Droits mis à jour', 'ok'); rerender(); }

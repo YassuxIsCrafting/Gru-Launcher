@@ -15,6 +15,7 @@
  *           GET/POST /api/admin/games, PUT/DELETE /api/admin/games/:id
  *           POST /api/admin/news, PUT/DELETE /api/admin/news/:id
  *           GET /api/admin/users, PUT /api/admin/users/:id { is_admin }
+ *           GET/POST /api/admin/users/:id/wallet {action: add|remove|set, amount_mad, note} (change a player's balance)
  *           GET/POST /api/admin/codes, PUT/DELETE /api/admin/codes/:id (wallet top-up codes)
  *           GET /api/admin/games/:slug/players, PUT /api/admin/games/:slug/players/:id {perk, given} (gift a Battle Pass)
  *  Wallet:   GET /api/wallet, POST /api/wallet/redeem {code}; purchases and subscriptions are paid from it
@@ -985,6 +986,54 @@ route('PUT', '/api/admin/users/:id', async (req, env, p) => {
   }
   await env.DB.prepare('UPDATE users SET is_admin = ? WHERE id = ?').bind(b.is_admin ? 1 : 0, Number(p.id)).run();
   return json({ ok: true });
+});
+
+// A player's wallet, seen and changed by an admin. Every change is written in the player's history.
+route('GET', '/api/admin/users/:id/wallet', async (req, env, p) => {
+  await requireAdmin(req, env);
+  const u = await env.DB.prepare('SELECT id, email, display_name, wallet_cents FROM users WHERE id = ?').bind(Number(p.id)).first<any>();
+  if (!u) throw new HttpError(404, 'Joueur introuvable');
+  const { results } = await env.DB.prepare(
+    'SELECT amount_cents, kind, label, created_at FROM wallet_tx WHERE user_id = ? ORDER BY id DESC LIMIT 100',
+  ).bind(u.id).all<any>();
+  return json({
+    user: { id: u.id, email: u.email, display_name: u.display_name },
+    balance_mad: u.wallet_cents / 100,
+    transactions: results.map(({ amount_cents, ...t }) => ({ ...t, amount_mad: amount_cents / 100 })),
+  });
+});
+
+const WALLET_LABEL: Record<string, string> = { add: "Crédit de l'équipe Gru", remove: "Retrait par l'équipe Gru", set: "Solde ajusté par l'équipe Gru" };
+const MAX_WALLET_CENTS = 10_000_00;
+
+route('POST', '/api/admin/users/:id/wallet', async (req, env, p) => {
+  await requireAdmin(req, env);
+  const b = await body<{ action?: string; amount_mad?: unknown; note?: unknown }>(req);
+  const action = String(b.action || '');
+  if (!Object.hasOwn(WALLET_LABEL, action)) throw new HttpError(400, 'Action invalide (add, remove ou set)');
+  const amount = typeof b.amount_mad === 'number' ? cents(b.amount_mad) : NaN;
+  if (!Number.isFinite(amount) || amount < (action === 'set' ? 0 : 1) || amount > MAX_WALLET_CENTS) {
+    throw new HttpError(400, `Montant invalide : entre ${action === 'set' ? '0' : '0,01'} et 10000 MAD`);
+  }
+  const label = String(b.note ?? '').trim().slice(0, 120) || WALLET_LABEL[action];
+  const id = Number(p.id);
+  // Both statements only apply if the balance is still the one just read, so a purchase made at the same moment is never lost.
+  for (let i = 0; i < 4; i++) {
+    const u = await env.DB.prepare('SELECT wallet_cents FROM users WHERE id = ?').bind(id).first<{ wallet_cents: number }>();
+    if (!u) throw new HttpError(404, 'Joueur introuvable');
+    const have = u.wallet_cents;
+    const next = action === 'add' ? have + amount : action === 'remove' ? have - amount : amount;
+    if (next < 0) throw new HttpError(400, `Ce joueur n'a que ${mad(have)}`);
+    if (next > MAX_WALLET_CENTS) throw new HttpError(400, 'Le solde ne peut pas dépasser 10000 MAD');
+    if (next === have) return json({ ok: true, changed_mad: 0, balance_mad: have / 100 });
+    const [, upd] = await env.DB.batch([
+      env.DB.prepare("INSERT INTO wallet_tx (user_id, amount_cents, kind, label) SELECT id, ?, 'admin', ? FROM users WHERE id = ? AND wallet_cents = ?")
+        .bind(next - have, label, id, have),
+      env.DB.prepare('UPDATE users SET wallet_cents = ? WHERE id = ? AND wallet_cents = ?').bind(next, id, have),
+    ]);
+    if (upd.meta.changes) return json({ ok: true, changed_mad: (next - have) / 100, balance_mad: next / 100 });
+  }
+  throw new HttpError(409, 'Le solde vient de changer, réessaie');
 });
 
 route('DELETE', '/api/admin/news/:id', async (req, env, p) => {

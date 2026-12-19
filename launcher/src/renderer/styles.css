@@ -454,6 +454,7 @@ button.sb-update:hover { background: rgba(51,184,250,.2); }
 .wtx { display: flex; flex-direction: column; }
 .wtx-row { display: flex; justify-content: space-between; align-items: center; padding: 11px 0; border-top: 1px solid #2a2a31; font-size: 13px; }
 .wtx-row:first-child { border-top: 0; }
+.aw-hist { max-height: 220px; overflow-y: auto; padding-right: 8px; }
 .wtx-row .muted { font-size: 12px; margin-top: 2px; }
 .wtx-row .plus { color: #6be59f; font-weight: 700; }
 .wtx-row .minus { color: #ff8a8a; font-weight: 700; }

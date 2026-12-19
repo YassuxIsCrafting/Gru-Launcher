@@ -122,6 +122,6 @@ Admins create top-up codes in the launcher under *Administration → Codes de re
 - can have an expiry date and a note (who it was for);
 - can be disabled or deleted at any time. The list shows who used each code.
 
-When the balance is too low at checkout, the launcher asks for a code right in the payment window. The admin *Utilisateurs* tab shows each player's balance.
+When the balance is too low at checkout, the launcher asks for a code right in the payment window. The admin *Utilisateurs* tab shows each player's balance. Its *Gérer* button adds money, removes some, or sets the balance directly (0 to 10000 MAD), with an optional note. Each change appears in the player's history.
 
-Routes: `GET /api/wallet` (balance and history), `POST /api/wallet/redeem {code}`, `GET/POST /api/admin/codes {amount_mad, count, max_uses, expires_on, code, note}`, `PUT/DELETE /api/admin/codes/:id`. The checks live in `redeemCode()` and `payFromWallet()` in `server/src/index.ts`.
+Routes: `GET /api/wallet` (balance and history), `POST /api/wallet/redeem {code}`, `GET/POST /api/admin/codes {amount_mad, count, max_uses, expires_on, code, note}`, `PUT/DELETE /api/admin/codes/:id`, `GET/POST /api/admin/users/:id/wallet {action: add|remove|set, amount_mad, note}`. The checks live in `redeemCode()` and `payFromWallet()` in `server/src/index.ts`.
